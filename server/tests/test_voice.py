@@ -1563,3 +1563,60 @@ async def test_a_slow_device_open_is_not_a_stall(monkeypatch):
         await asyncio.wait_for(call.speak("Copy that."), 3)
     out, = sd.outputs
     assert out.events == ["start", "stop", "close"] and out.voiced() > len(pcm)
+
+
+async def test_a_link_that_drops_during_the_recovery_redraw_never_reaches_claude():
+    brain = FakeBrain()
+    link = {"down": True, "lost_drawn": False, "checks": 0}
+
+    async def check(bridge, tag):
+        link["checks"] += 1
+        if link["down"]:
+            return ai_core.Link(False, "out of antenna range of Mars Hab")
+        return ai_core.Link(True, "antenna link", via="antenna")
+
+    def overlay_set(p):
+        for e in p["elements"]:
+            if e["text"].startswith("COMMS LOST"):
+                link["lost_drawn"] = True
+            elif e["text"] == "Thinking" and link["lost_drawn"]:
+                link["down"] = True  # the link drops while Thinking is drawn over COMMS LOST
+        return {"set": [e["id"] for e in p["elements"]], "total": 1}
+
+    h = handlers()
+    h["overlay.set"] = overlay_set
+    async with FakeGame(h) as game:
+        bridge = Bridge(port=game.port, token=TOKEN)
+        runner = runner_for(bridge, brain)
+        runner.gate = ai_core.AiCoreGate(bridge, banner=runner.hud, check=check, log=lambda _: None)
+        await runner.handle(chat("status?"))  # lost: COMMS LOST
+        link["down"] = False  # back in range while COMMS LOST is still up
+        await runner.handle(chat("status?"))  # linked, Thinking drawn (the link drops), checked again: lost
+    assert brain.asked == [] and link["checks"] == 3
+    assert banners(game) == ["Thinking", "COMMS LOST — NO LINK TO [AI-CORE]", "Thinking",
+                             "COMMS LOST — NO LINK TO [AI-CORE]"]
+
+
+async def test_comms_lost_during_a_long_reply_shows_its_full_fade_after_the_reply():
+    now = [100.0]
+    async with FakeGame(handlers()) as game:
+        bridge = Bridge(port=game.port, token=TOKEN)
+        hud = CommsBanner(bridge, clock=lambda: now[0])
+        await hud.show("listening")
+        hud.enter("answering")
+        await hud.refresh()
+        await hud.show("lost")  # a chat lost the link mid-reply
+        now[0] = 110  # the reply plays on for 10 s
+        await hud.tick()
+        assert hud.state == "answering"
+        hud.leave("answering")
+        await hud.refresh()
+        assert hud.state == "lost"
+        now[0] = 115.9
+        await hud.tick()
+        assert hud.state == "lost"
+        now[0] = 116
+        await hud.tick()
+    assert banners(game) == ["Listening", "Answering", "COMMS LOST — NO LINK TO [AI-CORE]", "Listening"]
+    lost = next(e for m, p in game.calls if m == "overlay.set" for e in p["elements"] if e["text"].startswith("COMMS"))
+    assert lost["ttl"] == CommsBanner.LOST_TTL

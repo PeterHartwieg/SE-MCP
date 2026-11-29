@@ -202,15 +202,20 @@ class CommsBanner:
         self.drawn_at = 0.0
         self.active = {"thinking": 0, "answering": 0}
         self.lost_until = 0.0
+        # COMMS LOST waiting behind an Answering: its fade starts when it first shows.
+        self.lost_pending = False
 
     def on_air(self) -> bool:
         """A turn is thinking or a reply is playing: the radio is busy, whatever the line shows."""
         return any(self.active.values())
 
+    def lost_active(self) -> bool:
+        return self.lost_pending or self.clock() < self.lost_until
+
     def wanted(self) -> str:
         if self.active["answering"]:
             return "answering"
-        if self.clock() < self.lost_until:
+        if self.lost_active():
             return "lost"
         return "thinking" if self.active["thinking"] else "listening"
 
@@ -233,6 +238,9 @@ class CommsBanner:
     async def refresh(self) -> None:
         """Draws the line if what it should say has changed."""
         wanted = self.wanted()
+        if wanted == "lost" and self.lost_pending:  # first shown now: the full fade from here
+            self.lost_pending = False
+            self.lost_until = self.clock() + self.LOST_TTL
         if wanted != self.state:
             self.state = wanted
             await self.draw()
@@ -254,14 +262,16 @@ class CommsBanner:
             await self.refresh()
 
     def link_ok(self) -> None:
-        """The link checked out: any COMMS LOST still fading is over."""
-        self.lost_until = 0.0
+        """The link checked out: any COMMS LOST still fading (or waiting to show) is over."""
+        self.lost_until, self.lost_pending = 0.0, False
 
     async def show(self, state: str) -> None:
-        """`lost` starts (or restarts) the COMMS LOST fade; `listening` says the link is fine and redraws."""
+        """`lost` starts (or restarts) the COMMS LOST fade, from when it shows (after any Answering); `listening`
+        says the link is fine and redraws."""
         if state == "lost":
-            self.lost_until = self.clock() + self.LOST_TTL
-            self.state = None  # always drawn: the fade restarts
+            self.lost_pending = True
+            if self.state == "lost":
+                self.state = None  # already up: redrawn, the fade restarts
         elif state == "listening":
             self.link_ok()
         else:
@@ -398,11 +408,15 @@ class Runner:
         redraw = True
         try:
             await self.hud.refresh()
-            lost = await self.link_lost()
-            if lost is not None:
-                redraw = False
-                raise ai_core.CommsLost(lost)
-            if self.gate is not None:  # linked: an older COMMS LOST still fading is over
+            while True:
+                lost = await self.link_lost()
+                if lost is not None:
+                    redraw = False
+                    raise ai_core.CommsLost(lost)
+                if self.gate is None or not self.hud.lost_active():
+                    break
+                # Linked again: an older COMMS LOST is over. Thinking is drawn, then the link is checked once
+                # more, so the last check still comes after the HUD update.
                 self.hud.link_ok()
                 await self.hud.refresh()
             return await self.brain.ask(text, progress=progress)
