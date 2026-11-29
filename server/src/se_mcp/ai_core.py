@@ -73,8 +73,7 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
     the player can reach wins (programmable blocks first)."""
     try:
         listing = await bridge.call("grids.list", {})
-        grids = [g for g in (listing or {}).get("grids") or []
-                 if g.get("accessible") and g.get("relation") in OWN_RELATIONS]
+        grids = _own_grids(listing)
         tagged = await find_core(bridge, tag, grids)
         if not tagged:
             return Link(False, f"no block named {tag} on your grids")
@@ -92,13 +91,7 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
         controlled = (context or {}).get("controlled") or {}
         seat = str(controlled["gridId"]) if controlled.get("gridId") is not None else None
         def reach(core: dict[str, Any]) -> tuple[set[str], set[str]]:
-            """The core's own grids (a ship and its subgrids), and those plus anything docked to it."""
-            home = by_id.get(str(core.get("gridId")), {})
-            construct = str(home.get("constructId") or core.get("gridId"))
-            docked = str(home.get("dockedGroupId") or construct)
-            on_grid = {str(core.get("gridId"))} | {i for i, g in by_id.items()
-                                                   if str(g.get("constructId") or i) == construct}
-            return on_grid, on_grid | {i for i, g in by_id.items() if str(g.get("dockedGroupId") or i) == docked}
+            return _reach(core, by_id)
 
         def seated_link(core: dict[str, Any]) -> Link:
             name = grid_name(core)
@@ -120,8 +113,8 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
                     if seated is None or e.kind in SESSION_LOST:
                         raise
                     # Only the radio failed (a timeout, say): accept the seat once the game confirms the player
-                    # is still in it and the core still works. Any error there is no link.
-                    if await _still_seated(bridge, tag, seated, seat, by_id):
+                    # is still in it, still on or docked to the core's grid, and the core still works. Any error there is no link.
+                    if await _still_seated(bridge, tag, seated, seat):
                         return seated_link(seated)
                     return Link(False, f"no link to the game ({e})")
             # radio.signals lists only what the game relays to the listener; `direct` comes from its receivers.
@@ -135,15 +128,31 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
         return Link(False, f"no link to the game ({e})")
 
 
-async def _still_seated(bridge: Bridge, tag: str, core: dict[str, Any], seat: str | None,
-                        by_id: dict[str, dict[str, Any]]) -> bool:
-    """Whether the player is still on `seat` and `core` is still working, asked afresh (raises BridgeError)."""
+def _own_grids(listing: Any) -> list[dict[str, Any]]:
+    return [g for g in (listing or {}).get("grids") or []
+            if g.get("accessible") and g.get("relation") in OWN_RELATIONS]
+
+
+def _reach(core: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> tuple[set[str], set[str]]:
+    """The core's own grids (a ship and its subgrids), and those plus anything docked to it."""
+    home = by_id.get(str(core.get("gridId")), {})
+    construct = str(home.get("constructId") or core.get("gridId"))
+    docked = str(home.get("dockedGroupId") or construct)
+    on_grid = {str(core.get("gridId"))} | {i for i, g in by_id.items()
+                                           if str(g.get("constructId") or i) == construct}
+    return on_grid, on_grid | {i for i, g in by_id.items() if str(g.get("dockedGroupId") or i) == docked}
+
+
+async def _still_seated(bridge: Bridge, tag: str, core: dict[str, Any], seat: str | None) -> bool:
+    """Whether the player is still on `seat`, that seat is still on or docked to `core`'s grid and `core` still
+    works, all asked afresh (raises BridgeError)."""
     context = await bridge.call("player.context", {})
     controlled = (context or {}).get("controlled") or {}
     if controlled.get("gridId") is None or str(controlled["gridId"]) != seat:
         return False
+    by_id = {str(g["id"]): g for g in _own_grids(await bridge.call("grids.list", {}))}
     home = by_id.get(str(core.get("gridId")))
-    if home is None:
+    if home is None or seat not in _reach(core, by_id)[1]:
         return False
     return any(str(b.get("id")) == str(core.get("id")) and _is_working(b)
                for b in await find_core(bridge, tag, [home]))

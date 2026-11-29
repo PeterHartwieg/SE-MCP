@@ -844,3 +844,61 @@ async def test_chat_that_loses_its_link_during_the_hud_update_gets_the_lost_comm
     assert brain.asked == [] and played == [True]
     assert chats(game) == [("Hab AI", "[No signal: out of antenna range of Mars Hab]")]
     assert banners(game)[-1] == "COMMS LOST — NO LINK TO [AI-CORE]"
+
+
+async def test_a_late_untimed_buffer_from_before_key_down_stays_out_of_the_transcription():
+    now = [100.0]
+    rec = voice.Recorder(sd=FakeSD(), clock=lambda: now[0])
+    rec.rate = 1000
+    zero = SimpleNamespace(currentTime=0.0, inputBufferAdcTime=0.0)  # input-only MME
+    block = np.full((50, 1), 0.5, dtype=np.float32)
+
+    def deliver(at):
+        now[0] = at
+        rec._callback(block, 50, zero, None)
+
+    for i in range(20):  # the mic has been open a second, each 50 ms buffer delivered as it fills
+        deliver(100.0 + 0.05 * (i + 1))
+
+    class HeldPtt(FakePtt):
+        async def wait_release(self):
+            deliver(101.09)  # captured 101.00-101.05, all before key-down, delivered 40 ms late
+            for i in range(10):  # then 500 ms of held audio
+                deliver(101.11 + 0.05 * i)
+
+    stt = FakeTranscriber()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, stt=stt, recorder=rec)
+        call.ptt = HeldPtt()
+        await call.on_press(101.05)
+    wav, = stt.clips
+    with wave.open(io.BytesIO(wav)) as w:
+        assert w.getnframes() == 500
+
+
+async def test_two_queued_taps_are_each_judged_by_their_own_key_up():
+    ptt = voice.PushToTalk("v")
+    ptt._loop = asyncio.get_running_loop()
+    ptt.held = True
+
+    def taps():
+        ptt.set_held(False)  # the first tap ends at once
+        time.sleep(0.4)
+        ptt.set_held(True)  # a second tap, 400 ms later
+        time.sleep(0.05)
+        ptt.set_held(False)
+
+    def slow_lost_gate(bridge, banner, call):
+        async def slow(bridge, tag):
+            hook = threading.Thread(target=taps)  # the event loop is stalled while the hook sees both taps
+            hook.start()
+            hook.join()
+            return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+        return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=slow)
+
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, gate=slow_lost_gate)
+        call.ptt, call.min_seconds = ptt, 0.3
+        await call.on_press(time.monotonic())
+    assert call.player.played == [] and "COMMS LOST — NO LINK TO [AI-CORE]" not in banners(game)

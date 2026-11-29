@@ -17,6 +17,7 @@ import os
 import threading
 import time
 import wave
+from collections import deque
 from typing import Any, Awaitable, Callable, Protocol
 
 import numpy as np
@@ -46,6 +47,8 @@ STT_PROMPT = ("A Space Engineers player talking to their habitat AI over radio: 
               "refinery, assembler, antenna, connector, rover, drill, ice, uranium, [AI-CORE].")
 # Clips shorter than this are a stray tap of the key, not speech.
 MIN_CLIP_SECONDS = 0.35
+# How far back the mic's frame clock looks for a promptly delivered block (inputs without timestamps).
+FRAME_CLOCK_WINDOW = 5.0
 
 
 class VoiceSetupError(Exception):
@@ -210,6 +213,8 @@ class Recorder:
         self._lock = threading.Lock()
         self._chunks: list[tuple[float, np.ndarray]] = []  # (capture time of the first sample, samples)
         self._since: float | None = None
+        self._frames = 0  # samples delivered since the stream opened, for inputs without timestamps
+        self._anchors: deque[tuple[int, float]] = deque()  # (frames so far, latest possible stream start)
 
     def open(self) -> None:
         sd = self.sd or _sounddevice()
@@ -226,16 +231,34 @@ class Recorder:
 
     def _callback(self, indata: np.ndarray, frames: int, stream_time: Any, status: Any) -> None:
         # PortAudio says how long ago the block was captured (input latency); map that onto our clock. Some host
-        # APIs (input-only MME) give zero for both times: then assume the block was captured just before delivery,
-        # so its first sample is one block's duration old.
-        latency = len(indata) / self.rate
+        # APIs (input-only MME) give zero for both times: then count frames instead (see _frame_clock).
+        delivered = self.clock()
         try:
             now, adc = float(stream_time.currentTime), float(stream_time.inputBufferAdcTime)
             if adc > 0 and now >= adc:
-                latency = now - adc
+                self.feed(indata, at=delivered - (now - adc))
+                return
         except (AttributeError, TypeError, ValueError):
             pass
-        self.feed(indata, at=self.clock() - latency)
+        if getattr(status, "input_overflow", False):
+            self._anchors.clear()  # frames were lost: the count no longer matches the clock
+        self.feed(indata, at=self._frame_clock(len(indata), delivered))
+
+    def _frame_clock(self, frames: int, delivered: float) -> float:
+        """When a block without timestamps began, from the mic's own sample count: the n-th sample since the
+        stream started was captured at start + n/rate. A block ends no later than its delivery, so each
+        callback bounds `start` from above; the lowest bound of the last few seconds (the callbacks that came
+        promptly) holds however late this one is, and the short window follows clock drift."""
+        start = self._frames / self.rate
+        self._frames += frames
+        anchor = delivered - self._frames / self.rate
+        anchors = self._anchors
+        while anchors and anchors[-1][1] >= anchor:
+            anchors.pop()
+        anchors.append((self._frames, anchor))
+        while anchors[0][0] < self._frames - FRAME_CLOCK_WINDOW * self.rate:
+            anchors.popleft()
+        return anchors[0][1] + start
 
     def feed(self, indata: np.ndarray, at: float | None = None) -> None:
         """A block from the mic; `at` is when its first sample was captured (default: the block just ended)."""
@@ -330,8 +353,8 @@ class PushToTalk:
         self.kind, self.target = parse_ptt(spec)
         self.held = False
         self.clock = clock
-        # When the hook last saw the key go up, set on its thread: readable before asyncio gets the release.
-        self.last_release: float | None = None
+        # When the hook saw the key go up lately, kept on its thread: readable before asyncio gets the releases.
+        self._releases: deque[float] = deque(maxlen=32)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[tuple[bool, float]] = asyncio.Queue()
         self._listener: Any = None
@@ -366,9 +389,13 @@ class PushToTalk:
         self.held = down
         at = self.clock()
         if not down:
-            self.last_release = at
+            self._releases.append(at)
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._queue.put_nowait, (down, at))
+
+    def release_after(self, pressed: float) -> float | None:
+        """The hook's first key-up at or after `pressed` (a later tap's key-up mustn't stand in for it)."""
+        return next((at for at in list(self._releases) if at >= pressed), None)
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -562,8 +589,8 @@ class VoiceCall:
         (its key-up may still be queued behind a stalled event loop)."""
         if release.done() and not release.cancelled() and release.exception() is None:
             return release.result()[1]
-        hooked = getattr(self.ptt, "last_release", None)
-        return hooked if hooked is not None and hooked >= pressed else None
+        release_after = getattr(self.ptt, "release_after", None)
+        return release_after(pressed) if release_after is not None else None
 
     async def voice_event(self) -> dict[str, Any]:
         """A chat-like event for the transcript, with where the player is (seated or on foot)."""

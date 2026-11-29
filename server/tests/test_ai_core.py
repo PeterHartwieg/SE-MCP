@@ -258,3 +258,25 @@ async def test_a_radio_timeout_accepts_the_seat_only_after_revalidating_it():
 
     link = await check({**h, "radio.signals": timeout, "player.context": context_then_gone})
     assert not link.ok and "No world is loaded" in link.reason
+
+
+async def test_a_radio_timeout_rejects_the_seat_after_undocking_from_the_core():
+    # seated in the rover docked to the habitat; a preferred core elsewhere sends the check to the radio, and
+    # the rover undocks while radio.signals times out
+    outpost = grid(ARM, "Outpost")
+    docked = [grid(HAB, "Mars Hab", docked="D"), grid(ROVER, "Rover", docked="D"), outpost]
+    undocked = [grid(HAB, "Mars Hab"), grid(ROVER, "Rover"), outpost]
+    listings = iter([docked, undocked])
+    blocks = {ARM: [block("61", "Outpost AI [AI-CORE]", ARM)],
+              HAB: [block("71", "Hab [AI-CORE]", HAB, type="MyTerminalBlock")]}
+    seated = {"kind": "Cockpit", "gridId": ROVER, "gridName": "Rover"}
+    h = handlers(grids=docked, blocks=blocks, controlled=seated)
+
+    def timeout(_):
+        raise FakeGameError("timeout", "radio.signals timed out")
+
+    link = await check({**h, "radio.signals": timeout, "grids.list": lambda p: {"grids": next(listings)}})
+    assert not link.ok
+    # still docked on the recheck: the seat stands
+    link = await check({**h, "radio.signals": timeout})
+    assert link.ok and link.via == "seated" and link.core["id"] == "71"
