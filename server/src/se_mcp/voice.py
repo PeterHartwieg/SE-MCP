@@ -495,12 +495,18 @@ class Player:
         return playback
 
 
+class PlaybackError(Exception):
+    """The output device stopped playing a streamed reply."""
+
+
 class PlaybackStream:
     """One reply playing on an open callback-mode sounddevice.OutputStream. write() queues audio as it arrives
     (no native call, so nothing to race at shutdown); the device's callback plays it out; close() drains or aborts.
-    Writers wait while more than MAX_QUEUED_SECONDS are queued."""
+    Writers wait while more than MAX_QUEUED_SECONDS are queued. A device that stops asking for audio (inactive,
+    or no callback for STALL_SECONDS) raises PlaybackError from write() or close() instead of hanging the call."""
 
     MAX_QUEUED_SECONDS = 5.0
+    STALL_SECONDS = 2.0
 
     def __init__(self, resampler: StreamResampler, channels: int, rate: int):
         self.resampler, self.channels, self.rate = resampler, channels, rate
@@ -510,10 +516,12 @@ class PlaybackStream:
         self._queued = 0  # frames waiting in _queue
         self._ended = False
         self._played_out = threading.Event()  # set by the callback once the ended queue has run dry
+        self._last_pull = time.monotonic()  # when the callback last ran
 
     def callback(self, outdata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
         """PortAudio's thread: the next `frames` of queued audio, silence where there's none (yet)."""
         filled = 0
+        self._last_pull = time.monotonic()
         with self._lock:
             while filled < frames and self._queue:
                 head = self._queue[0]
@@ -536,8 +544,16 @@ class PlaybackStream:
                 self._queue.append(data)
                 self._queued += len(data)
 
+    def check(self) -> None:
+        """Raises PlaybackError when the device has stopped playing what's queued."""
+        if self.stream is not None and getattr(self.stream, "active", True) is False:
+            raise PlaybackError("the output device stopped")
+        if time.monotonic() - self._last_pull > self.STALL_SECONDS:
+            raise PlaybackError(f"the output device stopped playing (no audio pulled for {self.STALL_SECONDS:g}s)")
+
     async def write(self, samples: np.ndarray) -> None:
         while self._queued > self.MAX_QUEUED_SECONDS * self.rate:
+            self.check()
             await asyncio.sleep(0.02)
         self.write_now(samples)
 
@@ -552,17 +568,18 @@ class PlaybackStream:
 
     async def close(self, drain: bool = True) -> None:
         """drain=True: waits for the queued audio to play, then stops; False: cuts it off. Either way the stream is
-        closed in a worker thread that's waited for even if this is cancelled, so it's never left half-closed."""
+        closed in a worker thread that's waited for even if this is cancelled, so it's never left half-closed.
+        A device that stops playing while draining is aborted and raises PlaybackError (the audio didn't play)."""
         try:
             if drain:
                 with self._lock:
                     self._ended = True
                     if not self._queue:
                         self._played_out.set()
-                deadline = time.monotonic() + self._queued / self.rate + 2.0  # a stalled device can't hang us
-                while not self._played_out.is_set() and time.monotonic() < deadline:
+                while not self._played_out.is_set():
+                    self.check()
                     await asyncio.sleep(0.01)
-        except asyncio.CancelledError:
+        except BaseException:  # cancelled, or the device stalled: cut it off
             drain = False
             raise
         finally:
@@ -993,18 +1010,23 @@ class VoiceCall:
                 await out.write(fx.finish())
             drained = True
         finally:
+            cancelled = False  # a cancellation (shutdown) that arrived while waiting for the device to open
             if out is None:  # no audio came, it failed first, or we were cancelled: close the device once open
                 while not opening.done():
-                    with contextlib.suppress(asyncio.CancelledError):
+                    try:
                         await asyncio.wait({opening})
+                    except asyncio.CancelledError:
+                        cancelled = True
                 if not opening.cancelled() and opening.exception() is None:
                     out = opening.result()
             try:
                 if out is not None:
-                    await out.close(drain=drained)
+                    await out.close(drain=drained and not cancelled)
             finally:
                 if banner is not None:  # finish the show before speak() clears the banner
                     await asyncio.gather(banner, return_exceptions=True)
+                if cancelled:  # the stream is closed: now let the shutdown through
+                    raise asyncio.CancelledError
 
 
 def build_call(args: argparse.Namespace, runner: Runner, banner: CommsBanner,

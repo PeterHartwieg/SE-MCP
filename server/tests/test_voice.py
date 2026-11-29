@@ -1190,6 +1190,8 @@ class FakeOutputStream:
             raise RuntimeError("Blocking API not supported yet")  # what WDM-KS says to a blocking stream
         self.callback, self.kwargs, self.events, self.blocks = callback, kwargs, [], []
         self.closed, self.misuse = False, []
+        self.stall_after: int | None = sd.stall_after.pop(0) if sd.stall_after else None  # blocks, then hang
+        self.stall_inactive = sd.stall_inactive  # when stalled, report active=False (else stay "active", silent)
         self._running = threading.Event()
         self._thread: threading.Thread | None = None
         sd.outputs.append(self)
@@ -1198,6 +1200,9 @@ class FakeOutputStream:
         while self._running.is_set():
             if self.closed:
                 self.misuse.append("callback after close")
+            if self.stall_after is not None and len(self.blocks) >= self.stall_after:
+                time.sleep(0.01)  # the device stopped asking for audio
+                continue
             buf = np.full((self.BLOCK, self.kwargs["channels"]), np.nan, dtype=np.float32)
             self.callback(buf, self.BLOCK, None, None)
             self.blocks.append(buf.copy())
@@ -1214,6 +1219,11 @@ class FakeOutputStream:
         if self._thread is not None:
             self._thread.join()
         self.events.append(event)
+
+    @property
+    def active(self):
+        stalled = self.stall_after is not None and len(self.blocks) >= self.stall_after
+        return self._running.is_set() and not (stalled and self.stall_inactive)
 
     def stop(self):
         self._halt("stop")
@@ -1240,6 +1250,8 @@ class StreamingSD(FakeSD):
     def __init__(self):
         super().__init__()
         self.outputs: list[FakeOutputStream] = []
+        self.stall_after: list[int | None] = []  # per stream opened, in order
+        self.stall_inactive = False
 
     def OutputStream(self, **kwargs):  # noqa: N802
         return FakeOutputStream(self, **kwargs)
@@ -1418,3 +1430,71 @@ async def test_a_tts_stream_that_fails_midway_aborts_playback():
             await task
     assert logged.count("! Voice: stream reset") == 1 and chats(game) == []
     assert sd.outputs[0].events == ["start", "abort", "close"] and sd.outputs[0].misuse == []
+
+
+async def test_shutdown_during_a_device_open_after_the_tts_failed_still_ends_the_call():
+    sd = StreamingSD()
+    entered, resume = threading.Event(), threading.Event()
+    real = sd.OutputStream
+
+    def slow_open(**kwargs):
+        entered.set()
+        resume.wait(5)
+        return real(**kwargs)
+
+    sd.OutputStream = slow_open
+    logged = []
+    async with FakeGame(handlers()) as game:
+        call = streaming_call(game, sd, StreamingOpenAI([], fail=RuntimeError("tts down")))  # fails before audio
+        call.log = logged.append
+        call.ptt.presses.put_nowait(True)
+        task = asyncio.create_task(call.run())
+        await asyncio.to_thread(entered.wait, 5)
+        await asyncio.sleep(0.05)  # the TTS error is in; cleanup waits for the device
+        task.cancel()  # Ctrl+C
+        await asyncio.sleep(0.05)
+        resume.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)  # the call loop ends instead of waiting for another press
+        assert task.done()
+    out, = sd.outputs
+    assert out.events == ["start", "abort", "close"] and out.misuse == []
+    assert "! Voice: tts down" not in logged  # shutdown, not a voice error
+
+
+@pytest.mark.parametrize("inactive", [False, True])
+async def test_a_device_that_stops_mid_reply_is_reported_and_the_next_press_works(monkeypatch, inactive):
+    monkeypatch.setattr(voice.PlaybackStream, "STALL_SECONDS", 0.2)
+    monkeypatch.setattr(voice.PlaybackStream, "MAX_QUEUED_SECONDS", 0.2)  # the writer hits the queue limit
+    sd = StreamingSD()
+    sd.stall_after, sd.stall_inactive = [2, None], inactive  # the first stream hangs after 2 blocks
+    pcm = (tone(500, 24000, 1.0) * 32767).astype("<i2").tobytes()
+    pieces = [pcm[i:i + 4800] for i in range(0, len(pcm), 4800)]
+    logged = []
+    async with FakeGame(handlers()) as game:
+        call = streaming_call(game, sd, StreamingOpenAI(pieces))
+        call.log = logged.append
+        call.ptt.presses.put_nowait(True)
+        task = asyncio.create_task(call.run())
+        await wait_for(lambda: any(line.startswith("! Voice: the output device stopped") for line in logged))
+        await wait_for(lambda: "HAB AI: NO REPLY — SEE TERMINAL" in banners(game))
+        call.ptt.presses.put_nowait(True)  # the next turn plays
+        await wait_for(lambda: len(sd.outputs) == 2 and sd.outputs[1].events[-1:] == ["close"])
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    first, second = sd.outputs
+    assert first.events == ["start", "abort", "close"] and first.misuse == []
+    assert second.events == ["start", "stop", "close"] and second.voiced() > len(pcm)
+
+
+async def test_a_device_that_stops_while_draining_is_an_error_not_silence(monkeypatch):
+    monkeypatch.setattr(voice.PlaybackStream, "STALL_SECONDS", 0.2)
+    sd = StreamingSD()
+    sd.stall_after = [1]
+    pcm = (tone(500, 24000, 0.5) * 32767).astype("<i2").tobytes()  # all queued at once, then the drain waits
+    async with FakeGame(handlers()) as game:
+        call = streaming_call(game, sd, StreamingOpenAI([pcm]))
+        with pytest.raises(voice.PlaybackError):
+            await asyncio.wait_for(call.speak("Copy that."), 3)
+    assert sd.outputs[0].events == ["start", "abort", "close"]
