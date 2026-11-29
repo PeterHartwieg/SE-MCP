@@ -28,9 +28,10 @@ namespace SEMcp.Core.Services
         // release; dampeners: bool on the ship's controllers; release: drop every override on the ship.
         private object Set(JsonObject p)
         {
-            dispatcher.RequireWritable();
-            if (!dispatcher.Context.AllowAutopilot)
-                throw new RpcException(ErrorKind.FeatureDisabled, "Flying is turned off (allowAutopilot in config.json)");
+            dispatcher.RequireFlight();
+            // Every override set here is leased to the calling connection: released if it disconnects.
+            var leases = dispatcher.Flight;
+            long client = dispatcher.CurrentClient;
             int thrusters = 0, gyros = 0;
             if (p["thrusters"] is JsonObject t)
                 foreach (var kv in t)
@@ -38,6 +39,7 @@ namespace SEMcp.Core.Services
                     if (!(access.Block(long.Parse(kv.Key)) is IMyThrust thrust))
                         continue;
                     thrust.ThrustOverridePercentage = (float)Math.Max(0, Math.Min(1, kv.Value.GetValue<double>()));
+                    leases.Sync(client, thrust);
                     thrusters++;
                 }
             if (p["gyros"] is JsonObject g)
@@ -59,6 +61,7 @@ namespace SEMcp.Core.Services
                         gyro.SetValueFloat("Roll", 0);
                         gyro.GyroOverride = false;
                     }
+                    leases.Sync(client, gyro);
                     gyros++;
                 }
             if (p["gridId"] != null)
@@ -78,12 +81,17 @@ namespace SEMcp.Core.Services
                     if (p.Bool("release", false))
                     {
                         foreach (var th in gr.GetFatBlocks<IMyThrust>())
-                            if (access.CanUse(th)) th.ThrustOverridePercentage = 0;
+                            if (access.CanUse(th))
+                            {
+                                th.ThrustOverridePercentage = 0;
+                                leases.Sync(client, th);
+                            }
                         foreach (var gy in gr.GetFatBlocks<IMyGyro>())
                             if (access.CanUse(gy))
                             {
                                 gy.SetValueFloat("Pitch", 0); gy.SetValueFloat("Yaw", 0); gy.SetValueFloat("Roll", 0);
                                 gy.GyroOverride = false;
+                                leases.Sync(client, gy);
                             }
                     }
                 }

@@ -85,7 +85,7 @@ namespace SEMcp.Host
                 return new { posted = true };
             });
 
-            server = new TcpServer(config.Port, config.Token, Handle, Log);
+            server = new TcpServer(config.Port, config.Token, Handle, ClientClosed, Log);
             server.Start();
         }
 
@@ -112,6 +112,8 @@ namespace SEMcp.Host
 
         public void Stop()
         {
+            // Game thread: nothing a client set flying keeps flying once the host is gone (the flight dead-man).
+            dispatcher?.ReleaseAllFlight();
             server?.Stop();
             chat?.Stop();
             chat = null;
@@ -131,7 +133,18 @@ namespace SEMcp.Host
         }
 
         // Background thread. Host-level methods are answered here; everything else runs on the game thread.
-        private Task<JsonNode> Handle(string method, JsonObject parameters)
+        // Background thread. A client's connection closed: what it left overriding (thrust, gyros, autopilot) is
+        // released on the game thread. After Stop the queue is closed; Stop already released everything.
+        private void ClientClosed(long client)
+        {
+            var q = queue;
+            if (q == null)
+                return;
+            q.Run(() => { dispatcher.ClientClosed(client); return true; })
+                .ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        private Task<JsonNode> Handle(string method, JsonObject parameters, long client)
         {
             switch (method)
             {
@@ -148,7 +161,7 @@ namespace SEMcp.Host
                     return Task.FromResult(events.Recent(parameters));
             }
 
-            return queue.Run(() => Rpc.ToNode(dispatcher.Dispatch(method, parameters)));
+            return queue.Run(() => Rpc.ToNode(dispatcher.Dispatch(method, parameters, client)));
         }
 
         // Harmony (0Harmony) is loaded by Pulsar, not from the game folder, so point our references at that copy.

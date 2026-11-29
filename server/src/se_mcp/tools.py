@@ -96,19 +96,76 @@ class ReadonlyBridge:
         return getattr(self.inner, name)
 
 
+class CrewGuardBridge:
+    """Wraps a Bridge for a session the runner started (Martin or a worker, see workers.py): before each game
+    write, the runner's worker pool is asked whether it touches a grid or block another session holds a write
+    lock on, and if so the write is refused with a `locked` error. Reads pass straight through. If the runner
+    can't be asked, the write isn't sent either: the locks are enforced, not advisory."""
+
+    def __init__(self, bridge: Bridge, url: str, token: str, post: Callable[..., Awaitable[Any]] | None = None):
+        self.inner, self.url, self.token = bridge, url.rstrip("/"), token
+        self._post = post or self._http_post
+        self._client: Any = None  # one client for the server's life: docking writes many times a second
+
+    async def _http_post(self, payload: dict[str, Any]) -> Any:
+        import httpx
+
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=10)
+        response = await self._client.post(f"{self.url}/check_write", json=payload,
+                                           headers={"Authorization": f"Bearer {self.token}"})
+        return response.json()
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        if method not in READ_METHODS:
+            try:
+                body = await self._post({"method": method, "params": params or {}})
+                verdict = body.get("result") if isinstance(body, dict) else None
+                if not isinstance(verdict, dict):
+                    raise ValueError((body or {}).get("error") if isinstance(body, dict) else "bad reply")
+            except Exception as e:
+                raise BridgeError("locked", f"'{method}' not sent: couldn't check the crew's write locks with the "
+                                            f"runner ({e}).") from None
+            if not verdict.get("ok"):
+                raise BridgeError("locked", str(verdict.get("reason") or f"'{method}' refused by a write lock."))
+        return await self.inner.call(method, params, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
 def readonly_env() -> bool:
     return os.environ.get("SE_MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def create_server(bridge: Bridge | None = None, readonly: bool | None = None) -> MCPServer:
-    """`readonly` (default: the SE_MCP_READONLY environment variable) refuses every game write."""
+def crew_env() -> tuple[str, str] | None:
+    """The runner's crew link (SE_MCP_CREW_URL / SE_MCP_CREW_TOKEN), set for the sessions it starts."""
+    url, token = os.environ.get("SE_MCP_CREW_URL", "").strip(), os.environ.get("SE_MCP_CREW_TOKEN", "").strip()
+    return (url, token) if url and token else None
+
+
+# Tools that write files on disk (the AI's soul, ships' notes): left out of a read-only server.
+FILE_WRITE_TOOLS = frozenset({"write_ship_notes", "write_ai_soul", "use_ai_soul"})
+
+
+def create_server(bridge: Bridge | None = None, readonly: bool | None = None,
+                  crew: tuple[str, str] | None = None) -> MCPServer:
+    """`readonly` (default: the SE_MCP_READONLY environment variable) refuses every game write and leaves out
+    the tools that write the soul or ship notes. `crew` (default: SE_MCP_CREW_URL / SE_MCP_CREW_TOKEN, set by the
+    runner) checks each game write against the worker pool's locks first."""
     bridge = bridge or Bridge()
-    if readonly_env() if readonly is None else readonly:
+    crew = crew if crew is not None else crew_env()
+    if crew is not None:
+        bridge = CrewGuardBridge(bridge, *crew)  # type: ignore[assignment]
+    readonly = readonly_env() if readonly is None else readonly
+    if readonly:
         bridge = ReadonlyBridge(bridge)  # type: ignore[assignment]
     server = MCPServer("space-engineers", instructions=INSTRUCTIONS)
     reminders = notes_mod.Reminders()
 
     def tool(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        if readonly and fn.__name__ in FILE_WRITE_TOOLS:
+            return fn  # a read-only worker doesn't get them at all
         # Text and images only; no structured output schema (it chokes on mixed text + image lists).
         return server.tool(structured_output=False)(_friendly_errors(fn))
 

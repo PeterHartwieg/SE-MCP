@@ -13,6 +13,11 @@ namespace SEMcp.Core
 
         public CoreContext Context { get; }
 
+        // The bridge connection whose request is running (0: the host itself). Flight overrides are leased to it.
+        public long CurrentClient { get; private set; }
+
+        internal FlightLeases Flight { get; } = new FlightLeases();
+
         public Dispatcher(CoreContext context)
         {
             Context = context;
@@ -43,11 +48,17 @@ namespace SEMcp.Core
 
         public bool Has(string method) => handlers.ContainsKey(method);
 
-        public object Dispatch(string method, JsonObject parameters)
+        public object Dispatch(string method, JsonObject parameters) => Dispatch(method, parameters, FlightLeases.HostClient);
+
+        // `client` identifies the bridge connection (any non-zero number), so what it leaves overriding can be
+        // released when it disconnects (ClientClosed).
+        public object Dispatch(string method, JsonObject parameters, long client)
         {
             if (!handlers.TryGetValue(method, out var handler))
                 throw new RpcException(ErrorKind.UnknownMethod, $"Unknown method '{method}'");
 
+            long outer = CurrentClient;
+            CurrentClient = client;
             try
             {
                 return handler(parameters ?? new JsonObject());
@@ -60,6 +71,42 @@ namespace SEMcp.Core
             {
                 throw new RpcException(ErrorKind.GameError, $"{e.GetType().Name}: {e.Message}");
             }
+            finally
+            {
+                CurrentClient = outer;
+            }
+        }
+
+        // The flight dead-man switch: a bridge client went away, so the thruster and gyro overrides and the
+        // autopilots it left on are released. Game thread only.
+        public void ClientClosed(long client) => ReleaseFlight(client, "disconnected");
+
+        // Host stop (hot reload, unload): every client's flight overrides are released. Game thread only.
+        public void ReleaseAllFlight() => ReleaseFlight(null, "the host stopped");
+
+        private void ReleaseFlight(long? client, string why)
+        {
+            if (Flight.Count == 0)
+                return;
+            try
+            {
+                var stopped = Flight.Release(client);
+                if (stopped.Count > 0)
+                    Context.Log($"flight released ({(client == null ? "" : $"client {client} ")}{why}): {string.Join(", ", stopped)}");
+            }
+            catch (Exception e)
+            {
+                Context.Log($"flight release failed: {e.Message}");
+            }
+        }
+
+        // Thruster and gyro overrides and autopilot, however they're written (flight.set, rc.*, or a generic
+        // property or action), obey allowAutopilot.
+        public void RequireFlight()
+        {
+            RequireWritable();
+            if (!Context.AllowAutopilot)
+                throw new RpcException(ErrorKind.FeatureDisabled, "Flying is turned off (allowAutopilot in config.json)");
         }
 
         public void RequireSession()

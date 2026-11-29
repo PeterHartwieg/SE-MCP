@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import contextlib
 import io
+import math
 import os
 import threading
 import time
@@ -53,6 +54,11 @@ STT_PROMPT = ("A Space Engineers player talking to their habitat AI over radio: 
               "refinery, assembler, antenna, connector, rover, drill, ice, uranium, [AI-CORE].")
 # Clips shorter than this are a stray tap of the key, not speech.
 MIN_CLIP_SECONDS = 0.35
+# Push-to-talk stuck-key guard: the longest one hold may last, how often the key's real state is checked while
+# it's held, and how close key-downs must follow each other to count as the key's own auto-repeat.
+MAX_HOLD_SECONDS = 60.0
+KEY_POLL_SECONDS = 0.25
+REPEAT_GAP_SECONDS = 1.0
 # Silence trimming before transcription: 10 ms frames quieter than this (RMS, and 8% of the loudest frame) are
 # silence; the speech keeps this much padding on each side so the first and last syllable aren't clipped.
 SILENCE_FLOOR = 0.008
@@ -617,20 +623,80 @@ def parse_ptt(spec: str) -> tuple[str, str]:
     return "key", name
 
 
+def _windows_key_state(kind: str, target: str) -> Callable[[], bool] | None:
+    """Whether the PTT key is physically down right now, from Windows (GetAsyncKeyState), or None where that
+    can't be asked (other systems, a key without a known virtual-key code)."""
+    import sys
+
+    if sys.platform != "win32":
+        return None
+    vk: int | None = None
+    if kind == "mouse":
+        vk = {"middle": 0x04, "x1": 0x05, "x2": 0x06}.get(target)
+    elif len(target) == 1 and target.isalnum():
+        vk = ord(target.upper())
+    else:
+        try:
+            from pynput import keyboard
+            vk = getattr(getattr(getattr(keyboard.Key, target), "value", None), "vk", None)
+        except Exception:
+            vk = None
+    if vk is None:
+        return None
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32")  # type: ignore[attr-defined]
+    except (OSError, AttributeError):
+        return None
+    return lambda: bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
 class PushToTalk:
     """A global key (or mouse button) hook: works while the game has focus. Press and release reach asyncio as
-    an ordered stream, each stamped (time.monotonic) when the hook saw it; the OS key repeat is ignored."""
+    an ordered stream, each stamped (time.monotonic) when the hook saw it; the OS key repeat is ignored.
 
-    def __init__(self, spec: str = "v", clock: Callable[[], float] = time.monotonic):
+    A key-up the hook misses (focus changes, a UAC prompt, a dropped hook event) must not leave the mic open: that
+    would record without end and keep the radio busy, so worker news (channel_idle) never goes out. So while the
+    key counts as held, its real state is polled where the OS can say (Windows), and one hold is capped at
+    `max_hold` seconds; either way the hold ends as a release, with a warning. After the cap, the key's own
+    auto-repeat doesn't start a new hold: only a fresh press does."""
+
+    def __init__(self, spec: str = "v", clock: Callable[[], float] = time.monotonic,
+                 max_hold: float = MAX_HOLD_SECONDS, key_state: Callable[[], bool | None] | None = None,
+                 log: Callable[[str], None] = print, poll: float = KEY_POLL_SECONDS):
         self.spec = spec
         self.kind, self.target = parse_ptt(spec)
-        self.held = False
         self.clock = clock
+        self.max_hold = max_hold
+        # None: ask the OS (Windows) once the hook starts; tests pass their own.
+        self.key_state = key_state
+        self.log = log
+        self.poll = poll
+        self._held = False
+        self._pressed_at = 0.0
+        # A hold ended by the cap: auto-repeat of the same key mustn't start another.
+        self._latched = False
+        self._last_down = -math.inf
+        self._up_reads = 0
         # When the hook saw the key go up lately, kept on its thread: readable before asyncio gets the releases.
         self._releases: deque[float] = deque(maxlen=32)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[tuple[bool, float]] = asyncio.Queue()
         self._listener: Any = None
+
+    @property
+    def held(self) -> bool:
+        """The key is down (as far as we can tell: a missed key-up is caught here, see check_stuck)."""
+        if self._held:
+            self.check_stuck()
+        return self._held
+
+    @held.setter
+    def held(self, down: bool) -> None:
+        self._held = bool(down)
+        if down:
+            self._pressed_at = self.clock()
+            self._up_reads = 0
 
     def validate(self) -> None:
         if self.kind == "mouse" or len(self.target) == 1:
@@ -657,14 +723,49 @@ class PushToTalk:
 
     def set_held(self, down: bool) -> None:
         """Called from the hook's thread."""
-        if down == self.held:
-            return  # key repeat
-        self.held = down
         at = self.clock()
-        if not down:
+        if down:
+            last, self._last_down = self._last_down, at
+            if self._latched:
+                if at - last < REPEAT_GAP_SECONDS:
+                    return  # the capped key's own auto-repeat: not a new press
+                self._latched = False
+        else:
+            self._latched = False
+        if down == self._held:
+            return  # key repeat
+        self._release_or_press(down, at)
+
+    def _release_or_press(self, down: bool, at: float) -> None:
+        self._held = down
+        if down:
+            self._pressed_at, self._up_reads = at, 0
+        else:
             self._releases.append(at)
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._queue.put_nowait, (down, at))
+
+    def check_stuck(self) -> bool:
+        """Ends a hold whose key-up was missed: the OS says the key is up (twice in a row), or it has been held
+        longer than max_hold. True when it ended one."""
+        if not self._held:
+            return False
+        state = self.key_state() if self.key_state is not None else None
+        if state is False:
+            self._up_reads += 1
+            if self._up_reads >= 2:
+                self.log(f"! Push-to-talk: missed the '{self.spec}' key-up (the key is up); recording stopped.")
+                self._release_or_press(False, self.clock())
+                return True
+        elif state:
+            self._up_reads = 0
+        if self.max_hold and self.clock() - self._pressed_at >= self.max_hold:
+            self.log(f"! Push-to-talk: '{self.spec}' held for over {self.max_hold:g} s; treating it as released. "
+                     "Let go and press again to talk.")
+            self._latched = True
+            self._release_or_press(False, self._pressed_at + self.max_hold)
+            return True
+        return False
 
     def release_after(self, pressed: float) -> float | None:
         """The hook's first key-up at or after `pressed` (a later tap's key-up mustn't stand in for it)."""
@@ -673,6 +774,8 @@ class PushToTalk:
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
         self.validate()
+        if self.key_state is None:
+            self.key_state = _windows_key_state(self.kind, self.target)
         if self.kind == "mouse":
             from pynput import mouse
 
@@ -703,9 +806,14 @@ class PushToTalk:
                 return at
 
     async def wait_release(self) -> float:
-        """When the key physically went up (not when asyncio got round to it)."""
+        """When the key physically went up (not when asyncio got round to it). While it's held, the stuck-key
+        guard (check_stuck) runs every `poll` seconds, so a missed key-up still ends the recording."""
         while True:
-            down, at = await self._queue.get()
+            try:
+                down, at = await asyncio.wait_for(self._queue.get(), self.poll if self._held else None)
+            except asyncio.TimeoutError:
+                self.check_stuck()  # queues the release it decides on
+                continue
             if not down:
                 return at
 
@@ -1149,7 +1257,7 @@ def build_call(args: argparse.Namespace, runner: Runner, banner: CommsBanner,
         from openai import AsyncOpenAI
         openai_client = AsyncOpenAI(api_key=key)
     sd = sd or _sounddevice()
-    ptt = PushToTalk(args.ptt)
+    ptt = PushToTalk(args.ptt, log=log)
     ptt.validate()
     mic = resolve_device(args.mic_device, "input", sd)
     out = resolve_device(args.output_device, "output", sd)

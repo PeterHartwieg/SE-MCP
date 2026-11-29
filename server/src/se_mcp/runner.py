@@ -17,14 +17,14 @@ import json
 import math
 import os
 import re
-import shutil
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Protocol
+from typing import Any, AsyncIterator, Callable, Protocol, Sequence
 
-from . import ai_core, companion
+from . import ai_core, claude_cli, companion
 from .bridge import Bridge, BridgeError
 
 POLL_WAIT_MS = 25000
@@ -561,31 +561,43 @@ class CrewLink:
 
 def mcp_config(directory: Path, crew: CrewLink | None = None, readonly: bool = False) -> Path:
     """An MCP config that starts this same server with this same Python, so the runner needs no other setup.
-    With `crew`, a second server (se_mcp.workers_mcp) proxies the crew tools to the runner's worker pool.
+    With `crew`, a second server (se_mcp.workers_mcp) proxies the crew tools to the runner's worker pool, and the
+    game tools get the same link, so each game write is checked against the workers' locks before it's sent.
     `readonly` starts the game tools with SE_MCP_READONLY=1 (read-only workers)."""
     path = directory / "mcp.json"
     game: dict[str, Any] = {"command": sys.executable, "args": ["-m", "se_mcp"]}
-    if readonly:
-        game["env"] = {"SE_MCP_READONLY": "1"}
+    crew_env = ({"SE_MCP_CREW_URL": crew.url, "SE_MCP_CREW_TOKEN": crew.token, "SE_MCP_CREW_ROLE": crew.role}
+                if crew is not None else {})
+    env = {**({"SE_MCP_READONLY": "1"} if readonly else {}), **crew_env}
+    if env:
+        game["env"] = env
     servers: dict[str, Any] = {"space-engineers": game}
     if crew is not None:
-        servers[crew.server] = {"command": sys.executable, "args": ["-m", "se_mcp.workers_mcp"],
-                                "env": {"SE_MCP_CREW_URL": crew.url, "SE_MCP_CREW_TOKEN": crew.token,
-                                        "SE_MCP_CREW_ROLE": crew.role}}
+        servers[crew.server] = {"command": sys.executable, "args": ["-m", "se_mcp.workers_mcp"], "env": crew_env}
     directory.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8")
     return path
 
 
+# The system prompt for one Claude process, next to its mcp.json; removed when the process stops.
+PROMPT_FILE = "claude-system-prompt.md"
+
+
 class ClaudeBrain:
     """One headless Claude Code process kept open between messages (stream-json in and out), on the user's plan,
     with only the game's tools. It's restarted, resuming the same conversation, when it dies, hangs or the soul
-    changes."""
+    changes.
 
-    def __init__(self, claude: str, directory: Path, conversation: Conversation, model: str | None = None,
-                 timeout: float | None = 600, log: Callable[[str], None] = print, effort: str | None = "medium",
-                 radio: bool = False, crew: CrewLink | None = None, readonly: bool = False):
-        self.claude = claude
+    `claude` is the program, or the command from claude_cli.resolve_claude: on Windows the native claude.exe
+    behind npm's claude.cmd, never the shim (cmd.exe would cut the arguments at the first newline). The system
+    prompt goes in a file (--append-system-prompt-file); an older CLI that rejects that flag gets it inline."""
+
+    def __init__(self, claude: str | Sequence[str], directory: Path, conversation: Conversation,
+                 model: str | None = None, timeout: float | None = 600, log: Callable[[str], None] = print,
+                 effort: str | None = "medium", radio: bool = False, crew: CrewLink | None = None,
+                 readonly: bool = False):
+        self.command = [claude] if isinstance(claude, str) else list(claude)
+        self.claude = self.command[0]
         self.directory = directory
         self.conversation = conversation
         self.model = model
@@ -599,6 +611,11 @@ class ClaudeBrain:
         self.soul_stamp: float | None = None
         self.code_stamp: float | None = None
         self.lock = asyncio.Lock()
+        # False once this CLI rejected --append-system-prompt-file: from then on the prompt goes inline.
+        self.prompt_file = True
+        self.prompt_path = directory / PROMPT_FILE
+        # The model the running process reported in its init event (None until it has).
+        self.started_model: str | None = None
 
     def _soul_changed(self) -> bool:
         try:
@@ -624,11 +641,14 @@ class ClaudeBrain:
         # Headless turns otherwise start before the MCP server connects, with no game tools at all.
         return {**os.environ, "MCP_CONNECTION_NONBLOCKING": "false"}
 
-    def cli_args(self, session: str | None, system: str) -> list[str]:
-        """The `claude` command line for one headless companion process."""
-        args = [self.claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    def cli_args(self, session: str | None, system: str | None = None, prompt_file: Path | None = None) -> list[str]:
+        """The `claude` command line for one headless companion process. The system prompt is read from
+        `prompt_file` (--append-system-prompt-file) when given, else passed inline."""
+        prompt = (["--append-system-prompt-file", str(prompt_file)] if prompt_file is not None
+                  else ["--append-system-prompt", system or ""])
+        args = [*self.command, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--mcp-config", str(self.config), "--strict-mcp-config", "--tools", "",
-                "--allowedTools", ",".join(self.allowed_tools()), "--append-system-prompt", system]
+                "--allowedTools", ",".join(self.allowed_tools()), *prompt]
         if self.model:
             args += ["--model", self.model]
         if self.effort:
@@ -637,62 +657,109 @@ class ClaudeBrain:
             args += ["--resume", session]
         return args
 
+    def _write_prompt(self, system: str) -> Path:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.prompt_path.write_text(system, encoding="utf-8")
+        return self.prompt_path
+
+    def _remove_prompt(self) -> None:
+        with contextlib.suppress(OSError):
+            self.prompt_path.unlink(missing_ok=True)
+
     async def _start(self) -> asyncio.subprocess.Process:
+        if claude_cli.is_shell_shim(self.claude):
+            # cmd.exe would cut the arguments at the first newline and, when killed, leave claude.exe running.
+            raise RuntimeError(f"won't start '{self.claude}' through cmd.exe; pass --claude <path to claude.exe>")
         self.code_stamp = code_stamp()
         system = self.system_prompt()  # Martin's also stamps the soul; a worker's has none
-        args = self.cli_args(self.conversation.current(), system)
+        session = self.conversation.current()
+        if self.prompt_file:
+            args = self.cli_args(session, prompt_file=self._write_prompt(system))
+        else:
+            args = self.cli_args(session, system)
         env = self.environment()
+        self.started_model = None
         # A file rather than a pipe, so a chatty stderr nobody reads can't stall the process.
         with open(self.directory / "claude-stderr.log", "wb") as stderr:
             self.process = await asyncio.create_subprocess_exec(
                 *args, cwd=self.directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=stderr, limit=16 * 1024 * 1024)
-        session = self.conversation.current()
         self.log(f"(Claude started{', resuming the conversation' if session else ''})")
         return self.process
 
     async def _stop(self) -> None:
+        """Kills the process and everything it started (claude_cli.kill_tree), and removes the prompt file."""
         process, self.process = self.process, None
-        if process and process.returncode is None:
-            process.kill()
-            try:
-                await asyncio.wait_for(process.wait(), 5)
-            except asyncio.TimeoutError:
-                pass
+        try:
+            if process and process.returncode is None:
+                await claude_cli.kill_tree(process)
+                try:
+                    await asyncio.wait_for(process.wait(), 5)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._remove_prompt()
+
+    async def close(self) -> None:
+        """Runner exit: no Claude process (or prompt file) left behind."""
+        await self._stop()
 
     async def reset(self) -> None:
         async with self.lock:
             await self._stop()
             self.conversation.update(None)
 
+    def _check_model(self, message: dict[str, Any]) -> None:
+        """The init event names the model the process really runs. A mismatch means the command-line flags
+        didn't reach claude (as when a Windows .cmd shim cut them off at the system prompt's first newline)."""
+        if message.get("type") != "system" or message.get("subtype") != "init":
+            return
+        self.started_model = str(message.get("model") or "") or None
+        if not claude_cli.model_matches(self.model, self.started_model):
+            self.log(f"! Claude started with model '{self.started_model}', not the requested '{self.model}': "
+                     "its command-line flags may not have reached it (check --claude).")
+
+    def _prompt_file_rejected(self) -> bool:
+        """This CLI is too old for --append-system-prompt-file: from now on the prompt goes inline."""
+        if self.prompt_file and claude_cli.rejected_prompt_file(self._stderr()):
+            self.prompt_file = False
+            self.log("(This claude CLI has no --append-system-prompt-file; passing the system prompt inline.)")
+            return True
+        return False
+
     async def ask(self, text: str, progress: Progress | None = None) -> Turn:
         async with self.lock:
             if self.process is not None and (self.process.returncode is not None or self._soul_changed()
                                              or self._code_changed()):
                 await self._stop()
-            process = self.process or await self._start()
-            assert process.stdin is not None and process.stdout is not None
             message = {"type": "user", "message": {"role": "user", "content": text}}
-            try:
-                process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
-                await process.stdin.drain()
-                result = await asyncio.wait_for(self._read_result(process, progress), self.timeout)
-            except asyncio.TimeoutError:
-                await self._stop()
-                raise RuntimeError(f"it took longer than {self.timeout or 0:g}s") from None
-            except (ConnectionError, OSError, EOFError) as e:
-                await self._stop()
-                detail = self._stderr()
-                raise RuntimeError(f"Claude stopped ({detail or e})") from None
+            while True:
+                process = self.process or await self._start()
+                assert process.stdin is not None and process.stdout is not None
+                try:
+                    process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+                    await process.stdin.drain()
+                    result = await asyncio.wait_for(self._read_result(process, progress), self.timeout)
+                    break
+                except asyncio.TimeoutError:
+                    await self._stop()
+                    raise RuntimeError(f"it took longer than {self.timeout or 0:g}s") from None
+                except (ConnectionError, OSError, EOFError) as e:
+                    await self._stop()
+                    if self._prompt_file_rejected():
+                        continue  # once: the same message again, with the prompt inline
+                    detail = self._stderr()
+                    raise RuntimeError(f"Claude stopped ({detail or e})") from None
             if result.get("session_id"):
                 self.conversation.update(result["session_id"])
             if result.get("is_error"):
                 raise RuntimeError(str(result.get("result") or result.get("subtype") or "unknown error"))
             return Turn(str(result.get("result") or "").strip(), result.get("session_id"))
 
-    @staticmethod
-    async def _read_result(process: asyncio.subprocess.Process, progress: Progress | None = None) -> dict[str, Any]:
-        """Reads the stream until the turn's result, telling `progress` the name of each tool as it's called."""
+    async def _read_result(self, process: asyncio.subprocess.Process,
+                           progress: Progress | None = None) -> dict[str, Any]:
+        """Reads the stream until the turn's result, telling `progress` the name of each tool as it's called, and
+        checking the model in the init event."""
         assert process.stdout is not None
         while True:
             line = await process.stdout.readline()
@@ -702,8 +769,11 @@ class ClaudeBrain:
                 message = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(message, dict):
+                continue
             if message.get("type") == "result":
                 return message
+            self._check_model(message)
             if progress and message.get("type") == "assistant":
                 for block in (message.get("message") or {}).get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
@@ -718,7 +788,9 @@ class ClaudeBrain:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="se-mcp-runner", description=__doc__.splitlines()[0])
-    parser.add_argument("--claude", default=shutil.which("claude"), help="path to the claude CLI")
+    parser.add_argument("--claude", default=claude_cli.default_claude(),
+                        help="path to the claude CLI (on Windows, npm's claude.cmd is resolved to the claude.exe "
+                             "it runs; or pass claude.exe itself)")
     parser.add_argument("--model", default="opus", help="model for the companion (default: opus)")
     parser.add_argument("--effort", choices=EFFORT_CHOICES, default="medium",
                         help="Claude Code reasoning effort, passed as --effort to claude "
@@ -802,6 +874,12 @@ async def run_all(runner: Runner, call: Any | None = None, pool: Any | None = No
         await asyncio.gather(*sidecars, return_exceptions=True)
         if pool is not None:
             await pool.shutdown()
+        close = getattr(runner.brain, "close", None)
+        if close is not None:  # Martin's Claude (and everything it started) goes too
+            try:
+                await close()
+            except Exception as e:
+                runner.log(f"! Couldn't stop Claude: {e}")
 
 
 def main() -> None:
@@ -810,8 +888,11 @@ def main() -> None:
         from . import voice
         print(voice.list_audio_devices())
         return
-    if not args.claude:
-        sys.exit("Couldn't find the claude CLI on PATH; pass --claude <path>.")
+    try:
+        # On Windows: the claude.exe behind npm's claude.cmd, so no argument goes through cmd.exe.
+        claude = claude_cli.resolve_claude(args.claude)
+    except claude_cli.ClaudeLaunchError as e:
+        sys.exit(str(e))
     # Spoken replies need the radio reply style.
     radio = args.radio or args.voice
 
@@ -828,10 +909,10 @@ def main() -> None:
     pool = None
     if not args.no_workers:
         from .workers import WorkerPool
-        pool = WorkerPool(bridge, args.claude, directory / "workers", model=args.worker_model,
+        pool = WorkerPool(bridge, claude, directory / "workers", model=args.worker_model,
                           effort=args.worker_effort, log=log)
         pool.bind()  # the port goes in Martin's MCP config before Claude starts
-    brain = ClaudeBrain(args.claude, directory, conversation, args.model, args.timeout, log,
+    brain = ClaudeBrain(claude, directory, conversation, args.model, args.timeout, log,
                         effort=args.effort, radio=radio, crew=pool.link() if pool else None)
     banner = CommsBanner(bridge, args.ai_core_tag)
     runner = Runner(bridge, brain, log, radio=radio, hud=banner)
@@ -856,7 +937,7 @@ def main() -> None:
     extras = ", radio replies" if radio else ""
     workers_line = (f"Workers: model {args.worker_model}, effort {args.worker_effort} (no cap, no timeout)."
                     if pool else "Workers: off (--no-workers).")
-    print(f"SE-MCP companion: answering '/ai' chat, the Comms tab and watches with {args.claude} "
+    print(f"SE-MCP companion: answering '/ai' chat, the Comms tab and watches with {subprocess.list2cmdline(claude)} "
           f"(model {args.model}, effort {args.effort}{extras}).\n"
           f"{workers_line}\n"
           f"Personality: {companion.soul_path()}. {idle} Ctrl+C to stop.", flush=True)

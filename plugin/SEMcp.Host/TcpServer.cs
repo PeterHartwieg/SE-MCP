@@ -17,18 +17,24 @@ namespace SEMcp.Host
     {
         private readonly int port;
         private readonly string token;
-        private readonly Func<string, JsonObject, Task<JsonNode>> handle;
+        // (method, params, client id): the id names the connection, so the host can tell who set what.
+        private readonly Func<string, JsonObject, long, Task<JsonNode>> handle;
+        // Called once per authenticated connection when it closes (the client went away or the server stopped).
+        private readonly Action<long> closed;
         private readonly Action<string> log;
+        private long nextClient;
         private readonly CancellationTokenSource stopping = new CancellationTokenSource();
 
         private TcpListener listener;
         private readonly ConcurrentDictionary<TcpClient, byte> clients = new ConcurrentDictionary<TcpClient, byte>();
 
-        public TcpServer(int port, string token, Func<string, JsonObject, Task<JsonNode>> handle, Action<string> log)
+        public TcpServer(int port, string token, Func<string, JsonObject, long, Task<JsonNode>> handle, Action<long> closed,
+            Action<string> log)
         {
             this.port = port;
             this.token = token;
             this.handle = handle;
+            this.closed = closed;
             this.log = log;
         }
 
@@ -76,6 +82,8 @@ namespace SEMcp.Host
         private async Task Serve(TcpClient connection)
         {
             var writeLock = new SemaphoreSlim(1, 1);
+            long client = Interlocked.Increment(ref nextClient);
+            bool authenticated = false;
             try
             {
                 var stream = connection.GetStream();
@@ -91,6 +99,7 @@ namespace SEMcp.Host
 
                 if (!await Authenticate(reader, Send).ConfigureAwait(false))
                     return;
+                authenticated = true;
                 log($"Client connected ({clients.Count} open)");
 
                 string line;
@@ -100,7 +109,7 @@ namespace SEMcp.Host
                         continue;
                     // Requests run concurrently; responses carry their id.
                     string request = line;
-                    _ = Task.Run(async () => await Send(await HandleLine(request).ConfigureAwait(false)).ConfigureAwait(false));
+                    _ = Task.Run(async () => await Send(await HandleLine(request, client).ConfigureAwait(false)).ConfigureAwait(false));
                 }
             }
             catch (Exception) when (stopping.IsCancellationRequested)
@@ -121,6 +130,11 @@ namespace SEMcp.Host
                 connection.Close();
                 if (clients.TryRemove(connection, out _))
                     log($"Client disconnected ({clients.Count} open)");
+                if (authenticated)
+                {
+                    try { closed?.Invoke(client); }
+                    catch (Exception e) { log($"Disconnect cleanup failed: {e.Message}"); }
+                }
             }
         }
 
@@ -165,7 +179,7 @@ namespace SEMcp.Host
             }
         }
 
-        private async Task<JsonNode> HandleLine(string line)
+        private async Task<JsonNode> HandleLine(string line, long client)
         {
             JsonNode id = null;
             try
@@ -177,7 +191,7 @@ namespace SEMcp.Host
                     return Rpc.Error(id, "invalid_params", "Missing method");
 
                 var parameters = message["params"] as JsonObject;
-                JsonNode result = await handle(method, (JsonObject)parameters?.DeepClone()).ConfigureAwait(false);
+                JsonNode result = await handle(method, (JsonObject)parameters?.DeepClone(), client).ConfigureAwait(false);
                 return Rpc.Result(id, result);
             }
             catch (Exception e)
