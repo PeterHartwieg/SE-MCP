@@ -492,6 +492,7 @@ class Player:
         playback.stream = sd.OutputStream(device=self.device, samplerate=out_rate, channels=channels,
                                           dtype="float32", callback=playback.callback)
         playback.stream.start()
+        playback._last_pull = time.monotonic()  # a slow open isn't a stall: the clock starts once it's running
         return playback
 
 
@@ -516,7 +517,7 @@ class PlaybackStream:
         self._queued = 0  # frames waiting in _queue
         self._ended = False
         self._played_out = threading.Event()  # set by the callback once the ended queue has run dry
-        self._last_pull = time.monotonic()  # when the callback last ran
+        self._last_pull = time.monotonic()  # when the callback last ran (or the stream started)
 
     def callback(self, outdata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
         """PortAudio's thread: the next `frames` of queued audio, silence where there's none (yet)."""

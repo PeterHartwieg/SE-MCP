@@ -1191,12 +1191,14 @@ class FakeOutputStream:
         self.callback, self.kwargs, self.events, self.blocks = callback, kwargs, [], []
         self.closed, self.misuse = False, []
         self.stall_after: int | None = sd.stall_after.pop(0) if sd.stall_after else None  # blocks, then hang
+        self.first_callback_delay = sd.first_callback_delay
         self.stall_inactive = sd.stall_inactive  # when stalled, report active=False (else stay "active", silent)
         self._running = threading.Event()
         self._thread: threading.Thread | None = None
         sd.outputs.append(self)
 
     def _device(self):
+        time.sleep(self.first_callback_delay)
         while self._running.is_set():
             if self.closed:
                 self.misuse.append("callback after close")
@@ -1252,6 +1254,7 @@ class StreamingSD(FakeSD):
         self.outputs: list[FakeOutputStream] = []
         self.stall_after: list[int | None] = []  # per stream opened, in order
         self.stall_inactive = False
+        self.first_callback_delay = 0.0
 
     def OutputStream(self, **kwargs):  # noqa: N802
         return FakeOutputStream(self, **kwargs)
@@ -1498,3 +1501,22 @@ async def test_a_device_that_stops_while_draining_is_an_error_not_silence(monkey
         with pytest.raises(voice.PlaybackError):
             await asyncio.wait_for(call.speak("Copy that."), 3)
     assert sd.outputs[0].events == ["start", "abort", "close"]
+
+
+async def test_a_slow_device_open_is_not_a_stall(monkeypatch):
+    monkeypatch.setattr(voice.PlaybackStream, "STALL_SECONDS", 0.2)
+    sd = StreamingSD()
+    sd.first_callback_delay = 0.03  # the first buffer is asked for 30 ms after start()
+    real = sd.OutputStream
+
+    def slow_open(**kwargs):
+        time.sleep(0.3)  # longer than the stall interval
+        return real(**kwargs)
+
+    sd.OutputStream = slow_open
+    pcm = (tone(500, 24000, 0.2) * 32767).astype("<i2").tobytes()  # short: queued at once, then the drain
+    async with FakeGame(handlers()) as game:
+        call = streaming_call(game, sd, StreamingOpenAI([pcm]))
+        await asyncio.wait_for(call.speak("Copy that."), 3)
+    out, = sd.outputs
+    assert out.events == ["start", "stop", "close"] and out.voiced() > len(pcm)
