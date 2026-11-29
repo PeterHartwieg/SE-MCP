@@ -426,10 +426,17 @@ class WorkerPool:
             # Block names repeat across ships ("Programmable Block"): the id is the lock when the game knows it,
             # else the name, scoped to the grid it was named with.
             found = await self._resolve(resolve.block(self.bridge, block, grids[0] if grids else None))
+            if found and found.get("id") and not found.get("name"):  # named by id: ask the game what it's called
+                info = await self._resolve(self.bridge.call("block.get", {"blockId": str(found["id"])}))
+                if info and isinstance(info.get("block"), dict):
+                    found = {**info["block"], **found, "name": info["block"].get("name")}
             if found and found.get("id"):
                 labels[lock_key("block", str(found["id"]))] = block
                 scope = str(found.get("gridId") or (grid_ids[0] if grid_ids else "") or found["id"])
-                labels[lock_key("blockname", f"{scope}/{block}")] = block
+                # Aliases for a later lookup that fails: the block's real name, and what it was asked for by
+                # (an id or part of the name), so "*/<name>" from that lookup still finds this lock.
+                for alias in {block, str(found.get("name") or "")} - {""}:
+                    labels[lock_key("blockname", f"{scope}/{alias}")] = block
             else:  # unknown which block: conservatively, every block of that name on any grid
                 labels[lock_key("blockname", f"*/{block}")] = block
         if self.closed:  # the runner began stopping while the lookups awaited the game

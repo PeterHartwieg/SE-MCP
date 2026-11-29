@@ -770,7 +770,7 @@ class ScriptedBridge:
         return {}
 
     def writes(self) -> list[str]:
-        return [m for m, _ in self.calls if m not in ("grids.list", "player.context", "blocks.list")]
+        return [m for m, _ in self.calls if m not in ("grids.list", "player.context", "blocks.list", "block.get")]
 
 
 async def test_same_block_name_on_two_ships_does_not_conflict():
@@ -1029,3 +1029,107 @@ async def test_voice_news_waits_if_the_link_drops_during_synthesis_and_echoes_on
             task.cancel()
     assert played == [1] and chats(game) == [("Martin", "Hangar script's in, Captain.")]
     assert len(brain.asked) == 1
+
+
+# ---------------------------------------------------------------------------------------------------- review fixes, round 3
+
+
+class HangarBridge(ScriptedBridge):
+    """Red's block is called 'Hangar PB' (id 9000001), and block.get knows it."""
+
+    async def call(self, method, params=None, **kwargs):
+        if method == "block.get":
+            self.calls.append((method, params or {}))
+            return {"block": {"id": params["blockId"], "name": "Hangar PB", "gridId": "1"}, "gridName": "Red"}
+        result = await super().call(method, params, **kwargs)
+        if method == "blocks.list" and (params or {}).get("type") != "RemoteControl":
+            result = {"blocks": [{**b, "name": "Hangar PB"} for b in result["blocks"]]}
+        return result
+
+
+async def test_a_block_locked_by_id_still_conflicts_with_its_name_when_the_lookup_fails():
+    bridge = HangarBridge()
+    pool, _ = pool_for(bridge, make=lambda: JobBrain(hold=asyncio.Event()))
+    assert (await pool.spawn("coder", "PB by id.", lock_blocks=["9000001"]))["status"] == "running"
+    assert ("block.get", {"blockId": "9000001"}) in bridge.calls
+    bridge.fail_blocks = True
+    assert "coder-1 holds it" in await pool.spawn("coder", "Same PB by name.", lock_blocks=["Hangar PB"])
+    await pool.shutdown()
+
+
+async def test_a_block_locked_by_part_of_its_name_still_conflicts_when_the_lookup_fails():
+    bridge = HangarBridge()
+    pool, _ = pool_for(bridge, make=lambda: JobBrain(hold=asyncio.Event()))
+    assert (await pool.spawn("coder", "The PB.", lock_blocks=["PB"]))["status"] == "running"
+    bridge.fail_blocks = True
+    assert "coder-1 holds it" in await pool.spawn("coder", "Same PB by full name.", lock_blocks=["Hangar PB"])
+    await pool.shutdown()
+
+
+def buffered_call(runner, device, synthesize, ptt=None, echo_chat=True):
+    """A VoiceCall on the buffered (non-streamed, e.g. ElevenLabs) speech path, with a slow output device."""
+    return VoiceCall(runner, ptt or SimpleNamespace(held=False), None, device, None,
+                     SimpleNamespace(synthesize=synthesize, rate=24000), CommsBanner(runner.bridge),
+                     echo_chat=echo_chat)
+
+
+async def test_buffered_news_waits_if_the_mic_is_keyed_while_the_device_opens():
+    import numpy as np
+
+    async with FakeGame(handlers()) as game:
+        runner, _ = martin(game)
+        device = SlowDevice()
+        synthesized = asyncio.Event()
+
+        async def synthesize(text):
+            synthesized.set()
+            return np.zeros(240, dtype=np.float32)
+
+        call = buffered_call(runner, device, synthesize)
+
+        async def ready():
+            return call.channel_idle()
+
+        speaking = asyncio.create_task(
+            call.announce({"type": "worker", "source": "voice", "context": {}}, "Done.", ready=ready))
+        await synthesized.wait()
+        await asyncio.sleep(0.02)  # the device is opening
+        call.ptt.held, call.banner.state = True, "open"
+        device.opened.set()
+        assert await asyncio.wait_for(speaking, 5) is False
+        assert device.writes == [] and device.closed == [False] and call.banner.state == "open"
+    assert chats(game) == []
+
+
+async def test_buffered_news_waits_if_the_link_drops_while_the_device_opens():
+    import numpy as np
+
+    async with FakeGame(handlers()) as game:
+        runner, brain = martin(game)
+        link = Gate(ok=True)
+        runner.gate = link.gate(runner.bridge)
+        device = SlowDevice()
+        syntheses: list[int] = []
+
+        async def synthesize(text):
+            syntheses.append(1)
+            return np.zeros(240, dtype=np.float32)
+
+        call = buffered_call(runner, device, synthesize)
+        pool = await completed_pool(runner.bridge)
+        task = asyncio.create_task(Announcer(runner, pool, call, poll=0.01).run())
+        try:
+            await until(lambda: syntheses)
+            await asyncio.sleep(0.02)  # the device is opening
+            link.ok = False
+            device.opened.set()
+            await until(lambda: device.closed)
+            await asyncio.sleep(0.05)
+            assert device.writes == [] and device.closed == [False] and chats(game) == []
+            link.ok = True
+            await until(lambda: device.writes and chats(game))
+            await asyncio.sleep(0.05)
+        finally:
+            task.cancel()
+    assert len(device.writes) == 1 and device.closed == [False, True]
+    assert chats(game) == [("Martin", "Hangar script's in, Captain.")] and len(brain.asked) == 1

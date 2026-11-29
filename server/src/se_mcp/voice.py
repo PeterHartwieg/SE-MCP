@@ -1016,6 +1016,10 @@ class VoiceCall:
             audio = await self.tts.synthesize(text)
             if self.radio_effect:
                 audio = radio_fx(audio, self.tts.rate)
+            if ready is not None and getattr(self.player, "open_stream", None) is not None:
+                # A proactive message: open the device first, so the last check comes after its setup.
+                spoke = await self._play_guarded(audio, self.tts.rate, ready)
+                return spoke
             if ready is not None and not await ready():
                 spoke = False
                 return False
@@ -1029,6 +1033,34 @@ class VoiceCall:
         finally:
             if spoke:  # an aborted announcement mustn't clear the player's COMMS OPEN banner
                 await self.banner.clear()
+
+    async def _play_guarded(self, audio: np.ndarray, rate: int, ready: Ready) -> bool:
+        """Buffered audio through an output stream that's opened before `ready` is asked, so the check is the last
+        thing before the samples are queued. Declined: the device closes undrained and the banner is left alone."""
+        opening = asyncio.ensure_future(asyncio.to_thread(self.player.open_stream, rate))
+        out: PlaybackStream | None = None
+        show: asyncio.Future[None] | None = None
+        played = False
+        try:
+            out = await asyncio.shield(opening)
+            if not await ready():
+                return False
+            show = asyncio.ensure_future(self.banner.show("transmitting"))
+            await out.write(audio)
+            played = True
+            return True
+        finally:
+            if out is None:  # cancelled while the device opened: close it once it's open
+                def close_opened(f: asyncio.Future[Any]) -> None:
+                    if not f.cancelled() and f.exception() is None:
+                        asyncio.ensure_future(_finish_in_thread(lambda: f.result().close_blocking(False)))
+                opening.add_done_callback(close_opened)
+            else:
+                try:
+                    await out.close(drain=played)
+                finally:
+                    if show is not None:
+                        await asyncio.gather(show, return_exceptions=True)
 
     async def _speak_streamed(self, text: str, ready: Ready | None = None) -> bool:
         """Plays the reply while it's still being generated: each TTS chunk goes through the (stateful) radio FX
