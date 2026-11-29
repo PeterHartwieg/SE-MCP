@@ -204,8 +204,8 @@ class Recorder:
     Each block is stamped with when it was captured (time.monotonic, the PTT hook's clock), so the clip is cut to
     the physical press-to-release window: start(since=key-down) drops what a block straddling the press heard
     before it, and stop(until=key-up) what the mic heard after the key went up but before asyncio stopped it.
-    Inputs without timestamps can't show how late a buffer arrives, so start() reopens their stream instead: a
-    stream opened after the press holds nothing from before it."""
+    Inputs without timestamps can't show how late a buffer arrives, so prepare() reopens their stream instead (as
+    it does one that hasn't shown timestamps yet): a stream opened after the press holds nothing from before it."""
 
     def __init__(self, device: int | None = None, sd: Any = None, clock: Callable[[], float] = time.monotonic):
         self.device, self.sd, self.clock = device, sd, clock
@@ -218,6 +218,7 @@ class Recorder:
         self._frames = 0  # samples delivered since the stream opened, for inputs without timestamps
         self._anchors: deque[tuple[int, float]] = deque()  # (frames so far, latest possible stream start)
         self.untimed = False  # the input gave no capture timestamps
+        self.timed = False  # the input gave capture timestamps
         self._generation = 0  # callbacks from a stream closed since are ignored
 
 
@@ -250,6 +251,7 @@ class Recorder:
         try:
             now, adc = float(stream_time.currentTime), float(stream_time.inputBufferAdcTime)
             if adc > 0 and now >= adc:
+                self.timed = True
                 self.feed(indata, at=delivered - (now - adc))
                 return
         except (AttributeError, TypeError, ValueError):
@@ -284,13 +286,20 @@ class Recorder:
             if self.recording:
                 self._chunks.append((at, mono))
 
-    def start(self, since: float | None = None) -> None:
-        """Starts keeping audio; `since` (the physical key-down) drops anything captured before it."""
-        if self.untimed:
-            # The frame clock only bounds capture times from above: with every buffer delivered late, one that
-            # filled before the press would pass for one after it. A fresh stream can't hold pre-press audio.
+    def prepare(self) -> None:
+        """Run at key-down, before start(). The frame clock only bounds capture times from above: with every
+        buffer delivered late, one that filled before the press would pass for one after it. So an untimed
+        stream, or one that hasn't delivered a timestamped buffer yet, is reopened: a fresh stream can't hold
+        pre-press audio. Blocks for the stream stop/start, so the call loop runs it in a worker thread."""
+        if self.untimed or (self.stream is not None and not self.timed):
             self.close()
             self.open()
+
+    def start(self, since: float | None = None, prepare: bool = True) -> None:
+        """Starts keeping audio; `since` (the physical key-down) drops anything captured before it.
+        `prepare=False` when prepare() has already run for this press."""
+        if prepare:
+            self.prepare()
         with self._lock:
             self._chunks = []
             self._since = since
@@ -574,7 +583,9 @@ class VoiceCall:
         """`pressed`: when the key physically went down (time.monotonic), from the PTT hook."""
         if pressed is None:
             pressed = time.monotonic()
-        self.recorder.start(since=pressed)
+        # Reopening an untimed stream waits on the driver (~0.1-0.3 s on MME): keep it off the event loop.
+        await asyncio.to_thread(self.recorder.prepare)
+        self.recorder.start(since=pressed, prepare=False)
         release = asyncio.ensure_future(self._record_until_release())
         try:
             gate = self.runner.gate

@@ -377,7 +377,10 @@ class FakeRecorder:
     def close(self):
         self.closed = True
 
-    def start(self, since=None):
+    def prepare(self):
+        pass
+
+    def start(self, since=None, prepare=True):
         self.recording = True
 
     def stop(self, until=None):
@@ -904,6 +907,70 @@ async def untimed_call_clip(lag: float) -> np.ndarray:
 async def test_untimed_buffers_from_before_key_down_stay_out_of_the_transcription(lag):
     samples = await untimed_call_clip(lag)
     assert len(samples) == 500 and np.allclose(samples, 0.5, atol=1e-3)
+
+
+async def test_a_press_before_the_first_mic_callback_sends_no_pre_press_audio():
+    """The mic opened 30 ms before key-down and its first 50 ms buffer (zero timestamps) arrives 40 ms late:
+    timestamp support is still unknown at the press, so the stream is reopened then."""
+    now = [100.0]
+    sd = FakeSD()
+    rec = voice.Recorder(sd=sd, clock=lambda: now[0])
+    sd.devices[0]["default_samplerate"] = 1000.0
+    zero = SimpleNamespace(currentTime=0.0, inputBufferAdcTime=0.0)
+
+    def deliver(at, value, stream):
+        now[0] = at
+        stream.callback(np.full((50, 1), value, dtype=np.float32), 50, zero, None)
+
+    rec.open()
+    first = sd.streams[-1]
+
+    class HeldPtt(FakePtt):
+        async def wait_release(self):
+            assert len(sd.streams) == 2 and not first.active  # key-down reopened the unproven stream
+            deliver(100.09, 0.1, first)  # the old stream's first buffer, 30 ms of it from before the press
+            for i in range(10):  # 500 ms of held audio from the fresh stream
+                deliver(100.08 + 0.05 * i + 0.04, 0.5, sd.streams[-1])
+
+    stt = FakeTranscriber()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, stt=stt, recorder=rec)
+        call.ptt = HeldPtt()
+        await call.on_press(100.03)
+    wav, = stt.clips
+    with wave.open(io.BytesIO(wav)) as w:
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16) / 32767
+    assert len(samples) == 500 and np.allclose(samples, 0.5, atol=1e-3)
+
+
+async def test_a_timed_stream_is_kept_open_at_key_down():
+    sd = FakeSD()
+    rec = voice.Recorder(sd=sd, clock=lambda: 100.0)
+    rec.open()
+    sd.streams[-1].callback(np.zeros((50, 1), dtype=np.float32), 50,
+                            SimpleNamespace(currentTime=5.5, inputBufferAdcTime=5.4), None)
+    rec.start(since=100.0)
+    assert len(sd.streams) == 1 and sd.streams[0].active
+
+
+async def test_key_down_reopens_the_stream_off_the_event_loop():
+    loop_thread = threading.get_ident()
+    sd = FakeSD()
+    rec = voice.Recorder(sd=sd)
+    rec.untimed = True
+    rec.open()
+    threads = []
+    real_open = rec.open
+
+    def open_():
+        threads.append(threading.get_ident())
+        real_open()
+
+    rec.open = open_
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, recorder=rec)
+        await call.on_press()
+    assert threads and loop_thread not in threads
 
 
 async def test_two_queued_taps_are_each_judged_by_their_own_key_up():
