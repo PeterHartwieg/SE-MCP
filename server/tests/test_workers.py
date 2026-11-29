@@ -462,7 +462,7 @@ class FakeCall:
     def __init__(self, runner):
         self.runner = runner
         self.ptt = SimpleNamespace(held=False)
-        self.banner = SimpleNamespace(state=None)
+        self.banner = runner.hud  # the runner's one HUD line, as in production
         self.spoken: list[str] = []
 
     channel_idle = VoiceCall.channel_idle
@@ -535,13 +535,14 @@ async def test_news_waits_while_answering_or_the_mic_is_keyed():
     async with FakeGame(handlers()) as game:
         runner, brain = martin(game)
         call = FakeCall(runner)
-        call.banner.state = "answering"
+        call.banner.enter("answering")
         pool = await completed_pool(runner.bridge)
         task = asyncio.create_task(Announcer(runner, pool, call, poll=0.01).run())
         try:
             await asyncio.sleep(0.1)
             assert brain.asked == []
-            call.banner.state, call.ptt.held = "listening", True  # the HUD says Listening while keyed
+            call.banner.leave("answering")
+            call.ptt.held = True  # the HUD says Listening while keyed
             await asyncio.sleep(0.1)
             assert brain.asked == []
             call.ptt.held = False
@@ -601,6 +602,41 @@ async def test_news_that_loses_the_link_mid_wait_stays_queued():
     assert len(brain.asked) == 1 and chats(game) == [("Martin", "Hangar script's in, Captain.")]
 
 
+async def test_voice_news_that_loses_the_link_on_the_last_check_goes_out_once_it_is_back():
+    async with FakeGame(handlers()) as game:
+        runner, brain = martin(game)
+        link = Gate(ok=True)
+        runner.gate = link.gate(runner.bridge)
+        call = VoiceCall(runner, SimpleNamespace(held=False), None, None, None, None, runner.hud)
+        spoken: list[str] = []
+
+        async def speak(text, ready=None):
+            if ready is not None and not await ready():
+                return False
+            spoken.append(text)
+            return True
+
+        call.speak = speak
+        original = runner.link_lost
+        dropped = asyncio.Event()
+
+        async def drops_once():  # the link fails on think()'s own last check, the first time only
+            runner.link_lost = original
+            dropped.set()
+            return ai_core.Link(False, "out of antenna range")
+
+        runner.link_lost = drops_once
+        pool = await completed_pool(runner.bridge)
+        task = asyncio.create_task(Announcer(runner, pool, call, poll=0.01).run())
+        try:
+            await asyncio.wait_for(dropped.wait(), 5)
+            await until(lambda: spoken)
+        finally:
+            task.cancel()
+    assert spoken == ["Hangar script's in, Captain."] and len(brain.asked) == 1
+    assert runner.hud.state == "listening" and runner.gate.statics == []  # never stuck on Thinking; no static
+
+
 async def test_a_blocked_worker_asks_through_martin_with_its_id():
     pool, _ = pool_for(offline_bridge())
     cb = workers.CallbackEvent("blocked", "pilot-2", "dock-job", "pilot", radio="Port or starboard?",
@@ -630,14 +666,18 @@ async def test_voice_announce_honours_echo_chat():
 
 
 def test_channel_idle_ignores_listening_and_the_fading_comms_lost():
-    call = SimpleNamespace(ptt=SimpleNamespace(held=False), banner=SimpleNamespace(state=None))
-    for state, idle in ((None, True), ("listening", True), ("lost", True), ("thinking", False),
-                        ("answering", False)):
-        call.banner.state = state
-        assert VoiceCall.channel_idle(call) is idle
-    for state in (None, "listening"):
-        call.banner.state, call.ptt.held = state, True
-        assert VoiceCall.channel_idle(call) is False
+    now = [0.0]
+    call = SimpleNamespace(ptt=SimpleNamespace(held=False), banner=CommsBanner(None, clock=lambda: now[0]))
+    assert VoiceCall.channel_idle(call) and call.banner.wanted() == "listening"
+    call.banner.lost_until = 6  # COMMS LOST fading
+    assert VoiceCall.channel_idle(call) and call.banner.wanted() == "lost"
+    for kind in ("thinking", "answering"):
+        call.banner.enter(kind)
+        assert VoiceCall.channel_idle(call) is False  # busy, even with COMMS LOST on the line
+        call.banner.leave(kind)
+    assert VoiceCall.channel_idle(call)
+    call.ptt.held = True
+    assert VoiceCall.channel_idle(call) is False  # keyed: the line says Listening, the radio isn't free
 
 
 # ---------------------------------------------------------------------------------------------------- runner wiring

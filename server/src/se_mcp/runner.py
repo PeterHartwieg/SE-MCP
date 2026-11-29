@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -20,7 +22,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, AsyncIterator, Callable, Protocol
 
 from . import ai_core, companion
 from .bridge import Bridge, BridgeError
@@ -175,8 +177,12 @@ class CommsBanner:
     """The AI's one line on the player's HUD: Listening (idle, or the mic keyed), Thinking (transcribing and the
     turn), Answering (the whole spoken reply), and, rarely, COMMS LOST when the [AI-CORE] link is down. Drawn with
     the plugin's overlay with a ttl, so it disappears on its own if the runner stops; the runner redraws it now
-    and then (tick). COMMS LOST fades after LOST_TTL and the line goes back to Listening. Error details go to the
-    terminal, not here."""
+    and then (tick). Error details go to the terminal, not here.
+
+    The line follows who is using the radio, not whoever drew last: turns `enter("thinking")` and playback
+    `enter("answering")` while they run, and `leave` after. Answering wins over everything (a chat or watch turn
+    finishing mid-reply doesn't flip it), then COMMS LOST until its LOST_TTL fade ends (a background turn that
+    finds the link still down doesn't cut it short), then Thinking, then Listening."""
 
     ID = "ai-status"
     LABELS = {
@@ -187,15 +193,26 @@ class CommsBanner:
     }
     TTL = 75
     LOST_TTL = 6
-    # Shown, but nobody is on the radio: background announcements (workers.py) may go ahead.
-    IDLE = (None, "listening", "lost")
 
     # Top centre: clear of the chat box (bottom-left), the toolbar and the ship panels.
     def __init__(self, bridge: Bridge, tag: str = ai_core.DEFAULT_TAG, x: float = 0.5, y: float = 0.04,
                  clock: Callable[[], float] = time.monotonic):
         self.bridge, self.tag, self.x, self.y, self.clock = bridge, tag, x, y, clock
-        self.state: str | None = None
+        self.state: str | None = None  # what's drawn
         self.drawn_at = 0.0
+        self.active = {"thinking": 0, "answering": 0}
+        self.lost_until = 0.0
+
+    def on_air(self) -> bool:
+        """A turn is thinking or a reply is playing: the radio is busy, whatever the line shows."""
+        return any(self.active.values())
+
+    def wanted(self) -> str:
+        if self.active["answering"]:
+            return "answering"
+        if self.clock() < self.lost_until:
+            return "lost"
+        return "thinking" if self.active["thinking"] else "listening"
 
     def text(self) -> str:
         return self.LABELS[self.state][0].format(tag=self.tag) if self.state else ""
@@ -207,25 +224,57 @@ class CommsBanner:
         if self.state is None:
             return
         self.drawn_at = self.clock()
-        ttl = self.LOST_TTL if self.state == "lost" else self.TTL
+        # COMMS LOST fades with what's left of its time (it may be redrawn after an Answering).
+        ttl = max(1, math.ceil(self.lost_until - self.drawn_at)) if self.state == "lost" else self.TTL
         await overlay_set(self.bridge, [{
             "id": self.ID, "kind": "text", "text": self.text(), "x": self.x, "y": self.y, "align": "center",
             "scale": 0.8, "color": self.color(), "background": "#00000080", "ttl": ttl}])
 
+    async def refresh(self) -> None:
+        """Draws the line if what it should say has changed."""
+        wanted = self.wanted()
+        if wanted != self.state:
+            self.state = wanted
+            await self.draw()
+
+    def enter(self, kind: str) -> None:
+        self.active[kind] += 1
+
+    def leave(self, kind: str) -> None:
+        self.active[kind] = max(0, self.active[kind] - 1)
+
+    @contextlib.asynccontextmanager
+    async def busy(self, kind: str) -> AsyncIterator[None]:
+        self.enter(kind)
+        try:
+            await self.refresh()
+            yield
+        finally:
+            self.leave(kind)
+            await self.refresh()
+
+    def link_ok(self) -> None:
+        """The link checked out: any COMMS LOST still fading is over."""
+        self.lost_until = 0.0
+
     async def show(self, state: str) -> None:
-        if state not in self.LABELS:
+        """`lost` starts (or restarts) the COMMS LOST fade; `listening` says the link is fine and redraws."""
+        if state == "lost":
+            self.lost_until = self.clock() + self.LOST_TTL
+            self.state = None  # always drawn: the fade restarts
+        elif state == "listening":
+            self.link_ok()
+        else:
             raise ValueError(f"unknown banner state '{state}'")
-        if state == self.state and state != "lost":  # already up (tick keeps it there); COMMS LOST restarts its fade
-            return
-        self.state = state
-        await self.draw()
+        await self.refresh()
 
     async def tick(self) -> None:
-        """Back to Listening once COMMS LOST has faded; otherwise a redraw before the ttl runs out."""
-        if self.state == "lost":
-            if self.clock() - self.drawn_at >= self.LOST_TTL:
-                await self.show("listening")
-        elif self.state is not None and self.clock() - self.drawn_at >= self.TTL / 3:
+        """Back to Listening (or Thinking) once COMMS LOST has faded; otherwise a redraw before the ttl runs out."""
+        if self.state is None:
+            return
+        if self.wanted() != self.state:
+            await self.refresh()
+        elif self.state != "lost" and self.clock() - self.drawn_at >= self.TTL / 3:
             await self.draw()
 
     async def clear(self) -> None:
@@ -340,26 +389,27 @@ class Runner:
         # One turn at a time across chat, events and voice, so they share the conversation in order.
         self.turn_lock = asyncio.Lock()
 
-    async def think(self, event: dict[str, Any], text: str, progress: Progress | None = None,
-                    hold: bool = False) -> Turn:
-        """Ask the brain while the HUD says Thinking; back to Listening after, unless `hold` (a voice turn: the
-        HUD stays on Thinking until the reply is spoken). `progress` is told each tool's name (not shown).
+    async def think(self, event: dict[str, Any], text: str, progress: Progress | None = None) -> Turn:
+        """Ask the brain while the HUD says Thinking. `progress` is told each tool's name (not shown).
         With --require-ai-core, the link is checked last, right before the brain is asked (after the HUD update,
-        under the caller's turn lock): raises ai_core.CommsLost when the AI can't be reached, leaving the HUD to
-        the caller (COMMS LOST, or back to Listening)."""
-        await self.hud.show("thinking")
-        settle = True
+        under the caller's turn lock): raises ai_core.CommsLost when the AI can't be reached. Then the HUD isn't
+        redrawn here: the caller shows COMMS LOST, or (a background turn) calls hud.refresh()."""
+        self.hud.enter("thinking")
+        redraw = True
         try:
+            await self.hud.refresh()
             lost = await self.link_lost()
             if lost is not None:
-                settle = False
+                redraw = False
                 raise ai_core.CommsLost(lost)
-            turn = await self.brain.ask(text, progress=progress)
-            settle = not hold
-            return turn
+            if self.gate is not None:  # linked: an older COMMS LOST still fading is over
+                self.hud.link_ok()
+                await self.hud.refresh()
+            return await self.brain.ask(text, progress=progress)
         finally:
-            if settle:
-                await self.hud.show("listening")
+            self.hud.leave("thinking")
+            if redraw:
+                await self.hud.refresh()
 
     async def reply(self, event: dict[str, Any], text: str) -> None:
         if self.radio:
@@ -414,7 +464,7 @@ class Runner:
             turn = await self.think(event, event_message(event))
         except ai_core.CommsLost as e:
             self.log(f"! Not passed on, comms lost: {e.link.reason}")
-            await self.hud.show("listening")
+            await self.hud.refresh()  # silently: a COMMS LOST still fading stays up
             return
         except Exception as e:
             self.log(f"! {e}")

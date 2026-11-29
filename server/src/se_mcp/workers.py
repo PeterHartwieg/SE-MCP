@@ -822,6 +822,7 @@ class Announcer:
                         answer = turn.reply.strip()
                     except ai_core.CommsLost as e:  # dropped while we waited: keep the news for when it's back
                         self.runner.log(f"(worker news waits for the link: {e.link.reason})")
+                        await self.runner.hud.refresh()  # off Thinking, quietly (no COMMS LOST)
                         continue
                     except Exception as e:  # Martin couldn't answer: say the worker's own line instead
                         self.runner.log(f"! {e}")

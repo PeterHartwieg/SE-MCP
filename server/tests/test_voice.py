@@ -572,8 +572,57 @@ async def test_chat_without_a_link_to_the_core_gets_no_claude_either():
         await runner.handle({"id": 2, "type": "watch", "text": "Suit oxygen low", "context": {}, "data": {}})
     assert brain.asked == [] and played == [True]
     assert chats(game) == [("Hab AI", "[No signal: [AI-CORE] on Mars Hab is unpowered or damaged]")]
-    # the chat gets the lost-comms signal; the watch is dropped quietly, back to Listening
-    assert banners(game) == ["Thinking", "COMMS LOST — NO LINK TO [AI-CORE]", "Thinking", "Listening"]
+    # the chat gets the lost-comms signal; the watch is dropped quietly and COMMS LOST stays up
+    assert banners(game) == ["Thinking", "COMMS LOST — NO LINK TO [AI-CORE]"]
+
+
+async def test_a_skipped_watch_leaves_comms_lost_up_until_it_fades():
+    now = [100.0]
+
+    async def no_link(bridge, tag):
+        return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+    async with FakeGame(handlers()) as game:
+        bridge = Bridge(port=game.port, token=TOKEN)
+        runner = runner_for(bridge, FakeBrain())
+        runner.hud.clock = lambda: now[0]
+        runner.gate = ai_core.AiCoreGate(bridge, banner=runner.hud, check=no_link, log=lambda _: None)
+        await runner.handle(chat("status?"))
+        now[0] = 101
+        await runner.handle({"id": 2, "type": "watch", "text": "Suit oxygen low", "context": {}, "data": {}})
+        assert runner.hud.state == "lost"
+        now[0] = 105.5
+        await runner.hud.tick()
+        assert runner.hud.state == "lost"
+        now[0] = 106
+        await runner.hud.tick()
+    assert banners(game) == ["Thinking", "COMMS LOST — NO LINK TO [AI-CORE]", "Listening"]
+    lost = next(e for m, p in game.calls if m == "overlay.set" for e in p["elements"] if e["text"].startswith("COMMS"))
+    assert lost["ttl"] == CommsBanner.LOST_TTL
+
+
+async def test_a_chat_turn_during_the_spoken_reply_keeps_answering_up_and_the_radio_busy():
+    playing, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowPlayer(FakePlayer):
+        async def play(self, samples, rate):
+            playing.set()
+            await finish.wait()
+            await super().play(samples, rate)
+
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, FakeBrain("Copy."))
+        call.player, call.ptt.held = SlowPlayer(), False
+        reply = asyncio.create_task(call.on_press())
+        await asyncio.wait_for(playing.wait(), 5)
+        await call.runner.handle(chat("typed while it talks"))  # a whole chat turn, mid-reply
+        await call.runner.handle({"id": 2, "type": "watch", "text": "Suit oxygen low", "context": {}, "data": {}})
+        assert call.banner.state == "answering" and banners(game)[-1] == "Answering"
+        assert not call.runner.turn_lock.locked() and call.channel_idle() is False  # no worker news over it
+        finish.set()
+        await reply
+    assert banners(game) == ["Listening", "Thinking", "Answering", "Listening"]
+    assert call.channel_idle()
 
 
 async def test_voice_waits_for_a_chat_turn_in_progress():
@@ -1354,14 +1403,14 @@ async def test_a_slow_hud_update_does_not_hold_back_the_first_audio():
     gate, hud = asyncio.Event(), asyncio.Event()
     async with FakeGame(handlers()) as game:
         call = streaming_call(game, sd, StreamingOpenAI([pcm[:4801], pcm[4801:]], gate))
-        real_show = call.banner.show
+        real_draw = call.banner.draw
 
-        async def show(state):
-            if state == "answering":
+        async def draw():
+            if call.banner.state == "answering":
                 await hud.wait()  # the game is busy: the overlay RPC hangs
-            await real_show(state)
+            await real_draw()
 
-        call.banner.show = show
+        call.banner.draw = draw
         task = asyncio.create_task(call.on_press())
         await wait_for(lambda: sd.outputs and sd.outputs[0].voiced() > CLICK_FRAMES + 2000)
         assert "Answering" not in banners(game)  # audio is out while the HUD update is pending

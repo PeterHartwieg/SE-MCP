@@ -815,6 +815,11 @@ class VoiceCall:
         self.stt, self.tts = stt, tts
         # The runner's HUD line: one overlay for chat, voice and the lost-comms signal.
         self.banner = banner or runner.hud
+        # A voice turn holds the line on Thinking from transcription until its reply starts playing (or the turn
+        # ends), so a chat turn finishing in between can't make the radio look free. Playbacks in progress: each
+        # holds Answering until its audio is done.
+        self._holding = False
+        self._answering = 0
         self.radio_effect, self.log, self.min_seconds = radio_effect, log, min_seconds
         # --voice-echo-chat: spoken replies and voice errors also go to the in-game chat. Off: voice and HUD only.
         self.echo_chat = echo_chat
@@ -893,7 +898,7 @@ class VoiceCall:
             # Leading and trailing silence only slow the upload and the transcription down.
             samples = trim_silence(samples, self.recorder.rate)
         if len(samples) < self.recorder.rate * self.min_seconds:  # a stray tap, or nothing said
-            await self.banner.show("listening")
+            await self.banner.refresh()
             return
         await self.converse(samples, self.recorder.rate)
 
@@ -919,7 +924,21 @@ class VoiceCall:
         return {"type": "chat", "source": "voice", "context": context, "data": {}}
 
     async def converse(self, samples: np.ndarray, rate: int) -> None:
-        await self.banner.show("thinking")
+        self.banner.enter("thinking")
+        self._holding = True
+        try:
+            await self.banner.refresh()
+            await self._converse(samples, rate)
+        finally:
+            self._release_hold()
+            await self.banner.refresh()
+
+    def _release_hold(self) -> None:
+        if self._holding:
+            self._holding = False
+            self.banner.leave("thinking")
+
+    async def _converse(self, samples: np.ndarray, rate: int) -> None:
         try:
             text = await self.stt.transcribe(wav_bytes(samples, rate))
         except Exception as e:  # bad key, no quota, network: say so in game, details (not the key) in the terminal
@@ -928,7 +947,6 @@ class VoiceCall:
             return
         if not text:
             self.log("(voice: heard nothing)")
-            await self.banner.show("listening")
             return
         event = await self.voice_event()
         event["text"] = text
@@ -936,11 +954,12 @@ class VoiceCall:
         try:
             async with self.runner.turn_lock:
                 # think() rechecks the link right before dispatch: it may have dropped while recording,
-                # transcribing, waiting for a chat turn or updating the HUD. Held on Thinking until speak().
-                turn = await self.runner.think(event, f"{context_line(event)}\n{text}", hold=True)
+                # transcribing, waiting for a chat turn or updating the HUD.
+                turn = await self.runner.think(event, f"{context_line(event)}\n{text}")
         except ai_core.CommsLost as e:
             assert self.runner.gate is not None
             self.log(f"! Comms lost: {e.link.reason}")
+            self._release_hold()  # COMMS LOST, not Thinking
             await self.runner.gate.lost()
             return
         except Exception as e:
@@ -949,16 +968,15 @@ class VoiceCall:
             return
         reply = spoken_text(turn.reply) or turn.reply.strip()
         if not reply or reply.strip(" .").upper() == SILENT:
-            await self.banner.show("listening")
             return
         self.log(f"< {reply}")
         await self.deliver(event, reply)
 
     def channel_idle(self) -> bool:
-        """Nobody is on the radio: the PTT key isn't held and the HUD says Listening (no turn thinking, nothing
-        being answered). Background announcements (workers.py) wait for this so they never talk over anyone.
-        COMMS LOST only fades out, so it counts as idle too."""
-        return not self.ptt.held and self.banner.state in CommsBanner.IDLE
+        """Nobody is on the radio: the PTT key isn't held, no turn is thinking and no reply is playing (whatever
+        the line shows: a fading COMMS LOST counts as idle). Background announcements (workers.py) wait for this
+        so they never talk over anyone."""
+        return not self.ptt.held and not self.banner.on_air()
 
     async def announce(self, event: dict[str, Any], text: str, ready: Ready | None = None,
                        linked: Ready | None = None) -> bool:
@@ -999,41 +1017,47 @@ class VoiceCall:
             pass
 
     async def _failed(self, event: dict[str, Any] | None, text: str) -> None:
-        """A voice turn that went wrong: back to Listening (the details are in the terminal), and the notice in
+        """A voice turn that went wrong: no error on the HUD (the details are in the terminal), and the notice in
         chat with --voice-echo-chat."""
-        await self.banner.show("listening")
+        await self.banner.refresh()
         if self.echo_chat:
             await self._post(event or await self.voice_event(), text)
 
     async def speak(self, text: str, ready: Ready | None = None) -> bool:
         """Speaks `text`. With `ready` (proactive messages), it's awaited right before the first audio, after the
         speech and the output device are ready; when it says no, nothing plays, the banner is left alone and
-        this returns False."""
-        spoke = True
+        this returns False. Answering stays up from the first audio until the playback is over."""
+        before = self._answering
         try:
             if getattr(self.tts, "stream", None) is not None and getattr(self.player, "open_stream", None) is not None:
-                spoke = await self._speak_streamed(text, ready)
-                return spoke
+                return await self._speak_streamed(text, ready)
             audio = await self.tts.synthesize(text)
             if self.radio_effect:
                 audio = radio_fx(audio, self.tts.rate)
             if ready is not None and getattr(self.player, "open_stream", None) is not None:
                 # A proactive message: open the device first, so the last check comes after its setup.
-                spoke = await self._play_guarded(audio, self.tts.rate, ready)
-                return spoke
+                return await self._play_guarded(audio, self.tts.rate, ready)
             if ready is not None and not await ready():
-                spoke = False
                 return False
             # Straight from the check to the audio: the HUD update runs alongside, as on the streamed path.
-            show = asyncio.ensure_future(self.banner.show("answering"))
+            show = self._start_answering()
             try:
                 await self.player.play(audio, self.tts.rate)
             finally:
                 await asyncio.gather(show, return_exceptions=True)
             return True
         finally:
-            if spoke:  # an aborted announcement leaves the HUD alone (the player may be keying the mic)
-                await self.banner.show("listening")
+            if self._answering > before:  # it played: an aborted announcement leaves the HUD alone
+                self._answering -= 1
+                self.banner.leave("answering")
+                await self.banner.refresh()
+
+    def _start_answering(self) -> asyncio.Future[None]:
+        """The first audio is going out: Answering (taking over from the turn's Thinking), drawn alongside."""
+        self._answering += 1
+        self.banner.enter("answering")
+        self._release_hold()
+        return asyncio.ensure_future(self.banner.refresh())
 
     async def _play_guarded(self, audio: np.ndarray, rate: int, ready: Ready) -> bool:
         """Buffered audio through an output stream that's opened before `ready` is asked, so the check is the last
@@ -1046,7 +1070,7 @@ class VoiceCall:
             out = await asyncio.shield(opening)
             if not await ready():
                 return False
-            show = asyncio.ensure_future(self.banner.show("answering"))
+            show = self._start_answering()
             await out.write(audio)
             played = True
             return True
@@ -1084,7 +1108,7 @@ class VoiceCall:
                         if ready is not None and not await ready():
                             return False
                         # The HUD update runs alongside: a slow game mustn't hold back the first audio.
-                        banner = asyncio.ensure_future(self.banner.show("answering"))
+                        banner = self._start_answering()
                         if fx is not None:
                             await out.write(fx.start())
                     await out.write(fx.process(chunk) if fx is not None else chunk)
