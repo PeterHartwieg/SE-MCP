@@ -228,7 +228,7 @@ Options:
 | `--idle-reset-hours <hours>` | `0` | Hours of quiet before starting a fresh conversation. `0` keeps one session across play sessions and relies on Claude Code's auto-compaction. Pass `3` to restore the old 3-hour idle reset |
 | `--radio` | off | Ask for 1-2 spoken radio-style sentences and flatten markdown or lists in replies, ready for voice playback |
 | `--timeout <seconds>` | `600` | How long one answer may take before it gives up |
-| `--claude <path>` | `claude` on PATH | Path to the Claude Code program if it isn't on PATH |
+| `--claude <path>` | `claude` on PATH | Path to the Claude Code program if it isn't on PATH. On Windows, npm's `claude.cmd` is resolved to the `claude.exe` it runs (`<npm>\node_modules\@anthropic-ai\claude-code\bin\claude.exe`) and that is started directly, never through `cmd.exe` (which cuts the arguments at the first newline) |
 | `--voice` | off | Push-to-talk voice calls into the same conversation (see [Voice calls](#voice-calls)) |
 | `--require-ai-core` | off | Only answer while you have a link to a powered `[AI-CORE]` block (see [The AI core](#the-ai-core)) |
 | `--worker-model <name>` | `opus` | Model for background workers (see [Background workers](#background-workers)) |
@@ -252,6 +252,8 @@ To get the reply going sooner, silence at the start and end of your clip is trim
    ```
 
 In game, hold **V** (or your `--ptt` key) and speak. The same HUD line says `Listening` while the key is down, `Thinking` while your words are transcribed and the AI works, and `Answering` for the whole spoken reply, then `Listening` again. If a voice turn fails (transcription, Claude or speech), it goes back to `Listening` and the runner's terminal says why (with `--voice-echo-chat`, the in-game chat gets a short notice too).
+
+If the key-up is missed (the hook can lose it when focus changes, say), the recording still ends: on Windows the runner checks the key's real state while it's held, and any single hold is capped at 60 seconds, then counts as released (the terminal says so). Let go and press again to talk.
 
 The key hook is global, so the key also reaches the game and any window you're typing in (V toggles the camera view in Space Engineers by default). Unbind it in the game's controls, or pick a free key: `--ptt f13`, `--ptt ctrl_r`, or a side mouse button with `--ptt mouse4` / `mouse5`.
 
@@ -287,10 +289,12 @@ Each worker is its own headless Claude Code process, started by the runner, with
 | `planner` | Long planning and research | read | nothing |
 
 - **No cap, no timer.** Start as many workers as you like. A worker runs until it's done, is cancelled ("cancel the docking job"), or the runner stops.
-- **Locks.** A job that writes to a grid or a block locks it, so two workers never fight over the same ship or script. Read jobs share. If a target is taken, the companion tells you which job holds it. Read-only workers (`auditor`, `planner`) can't change the game at all.
+- **Locks.** A job that writes to a grid or a block locks it, so two workers never fight over the same ship or script. Read jobs share. If a target is taken, the companion tells you which job holds it. The locks are checked on every game write, not only when a job starts: while a pilot holds a ship, nobody else (the companion included) can set its thrusters, gyros or autopilot, and while a coder holds a programmable block nobody else can replace its script. The refusal names the job that holds it.
+- **Read-only workers** (`auditor`, `planner`) can't change the game at all, and can't be given write access. They don't get the tools that write the AI's soul or ships' notes either.
 - **Questions.** Before something risky (overwriting a script that isn't theirs, docking somewhere new), a worker asks. The companion passes the question on, and your answer goes back to the worker, which carries on where it stopped.
 - **The announcement waits for the radio.** News never talks over you: it waits until you're not holding push-to-talk and nothing is being said. With `--require-ai-core`, workers keep working while you're out of range, and the news waits until the link is back ("While you were out of range, the hangar script compiled"). Several finished jobs are announced one at a time, oldest first.
-- **Stopping the runner** (Ctrl+C) stops every worker's Claude process and turns off the autopilot and flight overrides on any ship a pilot was flying. News that hasn't been announced yet is dropped.
+- **Stopping the runner** (Ctrl+C) stops every worker's Claude process (on Windows the whole process tree, so no `claude.exe` is left behind) and turns off the autopilot and flight overrides on any ship a pilot was flying, every remote control and grid in turn, even if one of them fails. News that hasn't been announced yet is dropped.
+- **Flight dead-man switch.** The plugin remembers which connection turned on each thrust override, gyro override and autopilot (through the flight tools, a remote control, or a generic block property or action). When that connection drops (a Claude process that crashed, was cancelled or restarted, or the runner stopping) or the plugin reloads, they're switched off, so a ship never keeps thrusting, spinning or flying for a controller that's gone. With `allowAutopilot` off, generic thrust and gyro override writes are refused too.
 - Workers don't show on the HUD line; ask the companion ("what are the workers doing?") to hear their status.
 
 Usage counts against your Claude plan per worker, like the companion's own turns. To run the companion on a faster model and keep the workers on Opus: `uv run se-mcp-runner --voice --model sonnet`.
@@ -315,7 +319,7 @@ To set it up:
 - It has this project's game tools only, plus the crew tools for its workers. Claude Code's own tools (files, shell, web) are switched off, for the workers too, so it can't touch your PC. Its game tools are approved in advance, so it doesn't stop to ask permission. The plugin's settings still apply: `readOnly`, `allowWeapons` and the rest.
 - It keeps one conversation going across play sessions (Claude Code auto-compacts when the context fills up). Type `/ai reset` to start a new one, or pass `--idle-reset-hours 3` to expire a session after 3 hours of quiet.
 - It's told to keep replies to one or two short spoken sentences and ask before risky actions; personalities can't remove those rules. Pass `--radio` for tighter radio-callout replies, and to strip markdown before the text is posted.
-- Its files live in `%AppData%\SpaceEngineers\SEMcp\runner\`: the personality, conversation id, and `claude-stderr.log`, which records errors from the Claude process. Set `SE_MCP_RUNNER_DIR` to move them.
+- Its files live in `%AppData%\SpaceEngineers\SEMcp\runner\`: the personality, conversation id, and `claude-stderr.log`, which records errors from the Claude process. Set `SE_MCP_RUNNER_DIR` to move them. The system prompt is handed to Claude in a file (`--append-system-prompt-file`, removed when the process stops), so a long personality hits no command-line limit. If Claude reports a different model than `--model` asked for, the terminal warns that its flags didn't arrive.
 
 ### If it doesn't answer
 

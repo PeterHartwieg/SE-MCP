@@ -16,6 +16,13 @@ namespace SEMcp.Host
     public sealed class HostModule : IHostModule
     {
         private const double FrameBudgetMs = 2;
+        // A client request still waiting for the game thread after this long is refused instead of run: its caller
+        // gave up long ago.
+        private const double StaleRequestSeconds = 25;
+        // A write the runner's lock check approved carries its deadline (wall-clock epoch seconds, same machine):
+        // after it the write is refused, not run, since its reservation there has expired and a worker may hold
+        // the target by now (tools.py NOT_AFTER_PARAM, workers.py _approve). Taken off before dispatch.
+        private const string NotAfterParam = "_notAfter";
 
         private ILoaderContext loader;
         private Config config;
@@ -85,7 +92,7 @@ namespace SEMcp.Host
                 return new { posted = true };
             });
 
-            server = new TcpServer(config.Port, config.Token, Handle, Log);
+            server = new TcpServer(config.Port, config.Token, Handle, ClientClosed, Log);
             server.Start();
         }
 
@@ -112,6 +119,31 @@ namespace SEMcp.Host
 
         public void Stop()
         {
+            // Game thread. No client request runs from here on (the ones still queued are refused when the queue
+            // drains below), so the flight dead-man release can go first, before any teardown that might throw.
+            try
+            {
+                dispatcher?.StopAccepting();
+                dispatcher?.ReleaseAllFlight();
+            }
+            catch (Exception e)
+            {
+                Log($"Flight release failed: {e.Message}");
+            }
+            try
+            {
+                StopRest();
+            }
+            finally
+            {
+                // Again, whatever the teardown did: anything that still got through is released too.
+                dispatcher?.ReleaseAllFlight();
+            }
+            Log("Host stopped");
+        }
+
+        private void StopRest()
+        {
             server?.Stop();
             chat?.Stop();
             chat = null;
@@ -127,12 +159,29 @@ namespace SEMcp.Host
             capture = null;
             AppDomain.CurrentDomain.AssemblyResolve -= ResolveLoaded;
             queue?.Close();
-            Log("Host stopped");
         }
 
         // Background thread. Host-level methods are answered here; everything else runs on the game thread.
-        private Task<JsonNode> Handle(string method, JsonObject parameters)
+        // Background thread. A client's connection closed: what it left overriding (thrust, gyros, autopilot) is
+        // released on the game thread. After Stop the queue is closed; Stop already released everything.
+        private void ClientClosed(long client)
         {
+            var q = queue;
+            if (q == null)
+                return;
+            q.Run(() => { dispatcher.ClientClosed(client); return true; })
+                .ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        private Task<JsonNode> Handle(string method, JsonObject parameters, long client)
+        {
+            double? notAfter = null;
+            if (parameters != null && parameters.TryGetPropertyValue(NotAfterParam, out var deadline))
+            {
+                parameters.Remove(NotAfterParam);
+                try { notAfter = deadline?.GetValue<double>(); }
+                catch (Exception) { return Task.FromException<JsonNode>(new RpcException(ErrorKind.InvalidParams, $"{NotAfterParam} must be a number")); }
+            }
             switch (method)
             {
                 case "debug.reload":
@@ -148,7 +197,15 @@ namespace SEMcp.Host
                     return Task.FromResult(events.Recent(parameters));
             }
 
-            return queue.Run(() => Rpc.ToNode(dispatcher.Dispatch(method, parameters)));
+            var waiting = System.Diagnostics.Stopwatch.StartNew();
+            return queue.Run(() =>
+            {
+                if (waiting.Elapsed.TotalSeconds > StaleRequestSeconds)
+                    throw new RpcException(ErrorKind.Timeout, $"'{method}' waited over {StaleRequestSeconds:0} s for the game and wasn't run");
+                if (notAfter is double limit && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 > limit)
+                    throw new RpcException(ErrorKind.Timeout, $"'{method}' arrived after its write-lock approval expired and wasn't run");
+                return Rpc.ToNode(dispatcher.Dispatch(method, parameters, client));
+            });
         }
 
         // Harmony (0Harmony) is loaded by Pulsar, not from the game folder, so point our references at that copy.

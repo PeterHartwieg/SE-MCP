@@ -28,9 +28,9 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, Sequence
 
-from . import ai_core, resolve
+from . import ai_core, resolve, targets
 from .bridge import Bridge, BridgeError
 from .runner import SILENT, ClaudeBrain, Conversation, CrewLink, Progress, Runner, Turn, context_line, spoken_text
 
@@ -47,6 +47,13 @@ DELAYED_SECONDS = 30.0
 # Claude Code's cap on one MCP tool call, in ms. request_input is held until someone answers, so it gets the most
 # Node's timers allow (2^31 - 1 ms, about 24 days); a worker still has no timeout of its own.
 MCP_TOOL_TIMEOUT_MS = str(2**31 - 1)
+# How long check_write trusts a block's grid from an earlier lookup.
+BLOCK_CACHE_SECONDS = 30.0
+# How long an approved write may stay in flight before a new write lock stops waiting for it (a bridge call times
+# out well before this).
+WRITE_RESERVATION_SECONDS = 30.0
+# The plugin refuses an approved write this long before its reservation expires (clock reads, dispatch).
+NOT_AFTER_MARGIN_SECONDS = 2.0
 
 WORKER_RULES = """You are a background worker for Martin, the AI companion who talks to a Space Engineers player over
 the radio. Martin handed you one job and went back to the radio; you do it with the space-engineers tools. You don't
@@ -141,6 +148,14 @@ class LockConflict(Exception):
     pass
 
 
+class TargetsUnknown(Exception):
+    """check_write couldn't look up what a write touches (the game didn't answer)."""
+
+
+# Bridge errors that mean the game looked and the target isn't there or isn't usable: a write on it fails too.
+GONE_KINDS = frozenset({"not_found", "access_denied", "no_session", "out_of_range", "invalid_params"})
+
+
 class TargetLocks:
     """Who holds which grid and block. A write lock is exclusive; read locks share with each other."""
 
@@ -174,6 +189,21 @@ class TargetLocks:
     def held(self, holder: str) -> list[str]:
         return sorted(k for k, holders in self._held.items() if holder in holders)
 
+    def others_write(self, holder: str) -> bool:
+        """Whether anyone but `holder` holds a write lock (if not, a write needs no lookup at all)."""
+        return any(mode == "write" and other != holder for h in self._held.values() for other, mode in h.items())
+
+    def write_conflict(self, keys: set[str], holder: str) -> tuple[str, str] | None:
+        """(key, holder) of a write lock someone else holds on one of `keys`: what a write must not touch. Read
+        locks don't stop a write here (an auditor reading a ship doesn't freeze it); they only matter at spawn."""
+        for key in sorted(keys):
+            for held, holders in self._held.items():
+                if _overlap(key, held):
+                    for other, mode in holders.items():
+                        if mode == "write" and other != holder:
+                            return key, other
+        return None
+
 
 def _overlap(a: str, b: str) -> bool:
     """Same key, or the same block name where one side couldn't tell which grid ("blockname:*/pb")."""
@@ -199,8 +229,8 @@ class WorkerBrainLike(Protocol):
 class WorkerBrain(ClaudeBrain):
     """A worker's own headless Claude: no soul, no restarts on soul or code changes, and no timeout."""
 
-    def __init__(self, claude: str, directory: Path, system: str, model: str | None, effort: str | None,
-                 crew: CrewLink, readonly: bool, log: Callable[[str], None] = print):
+    def __init__(self, claude: str | Sequence[str], directory: Path, system: str, model: str | None,
+                 effort: str | None, crew: CrewLink, readonly: bool, log: Callable[[str], None] = print):
         super().__init__(claude, directory, Conversation(directory / "conversation.json"), model, timeout=None,
                          log=log, effort=effort, crew=crew, readonly=readonly)
         self._system = system
@@ -276,7 +306,8 @@ BrainFactory = Callable[[Worker, CrewLink], WorkerBrainLike]
 
 
 class WorkerPool:
-    def __init__(self, bridge: Bridge | Any, claude: str | None = None, directory: Path | None = None,
+    def __init__(self, bridge: Bridge | Any, claude: str | Sequence[str] | None = None,
+                 directory: Path | None = None,
                  model: str = "opus", effort: str | None = "medium", log: Callable[[str], None] = print,
                  brain_factory: BrainFactory | None = None, clock: Callable[[], float] = time.monotonic):
         self.bridge, self.claude, self.directory = bridge, claude, directory
@@ -294,6 +325,12 @@ class WorkerPool:
         self.closed = False
         # Every job whose task hasn't ended, kept apart from the result history (which is pruned).
         self._live: dict[str, Worker] = {}
+        # block id -> (when looked up, (grid id, grid name, block name)), for check_write.
+        self._block_cache: dict[str, tuple[float, tuple[str, str, str]]] = {}
+        # Approved writes still in flight: reservation token -> (sequence number, expiry).
+        self._writes: dict[str, tuple[int, float]] = {}
+        self._write_seq = 0
+        self._writes_done = asyncio.Event()
 
     # ------------------------------------------------------------------ the control plane
 
@@ -371,7 +408,13 @@ class WorkerPool:
             writer.close()
 
     async def dispatch(self, caller: str, op: str, p: dict[str, Any]) -> Any:
-        """One crew tool call. Martin's tools need the main token; a worker's token only reaches its own two."""
+        """One crew tool call. Martin's tools need the main token; a worker's token only reaches its own two.
+        `check_write` comes from every session's game-tools server, before each game write."""
+        if op == "check_write":
+            return await self.check_write(caller, str(p.get("method") or ""),
+                                          p.get("params") if isinstance(p.get("params"), dict) else {})
+        if op == "write_done":
+            return self.write_done(str(p.get("reservation") or ""))
         if caller == "main":
             if op == "spawn":
                 return await self.spawn(p.get("role") or "", p.get("goal") or "", model=p.get("model"),
@@ -405,6 +448,9 @@ class WorkerPool:
         access = (access or ROLES[role].access).strip().lower()
         if access not in ACCESS_NOTES:
             return "access must be 'read' or 'write'."
+        if access == "write" and ROLES[role].access == "read":
+            return (f"A {role} is read-only; it can't get write access. Spawn a coder or pilot for the changes, "
+                    f"or a {role} with read access to report what should change.")
         if self.closed:
             return "The runner is shutting down; no new jobs."
         grids, blocks = _names(lock_grids), _names(lock_blocks)
@@ -462,6 +508,13 @@ class WorkerPool:
         worker = Worker(worker_id, (name or "").strip() or worker_id, role, goal.strip(), model or self.model,
                         access, secrets.token_urlsafe(24), self.clock(), grids, blocks, grid_ids)
         self.locks.acquire(worker.id, keys, access)
+        if access == "write":
+            # From here on a conflicting write is refused; one approved just before still in flight goes out
+            # before the job starts, so it can't land on the job's targets afterwards.
+            await self._settle_writes(self._write_seq)
+            if self.closed:
+                self.locks.release(worker.id)
+                return "The runner is shutting down; no new jobs."
         try:
             worker.brain = self.brain_factory(worker, self.link(worker))
         except Exception as e:
@@ -521,6 +574,183 @@ class WorkerPool:
             return f"{w.name} already {w.status}."
         await self._stop_worker(w)
         return f"Cancelled {w.name}."
+
+    # ------------------------------------------------------------------ lock enforcement
+
+    async def check_write(self, caller: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Asked by a session's game tools (tools.CrewGuardBridge) before each game write: `{"ok": true}`, or
+        `{"ok": false, "reason": ...}` when the write touches a grid or block another session holds a write lock
+        on. Martin holds no locks, so he can't write to a worker's targets; a worker can write to its own. A block
+        counts as on its grid: a pilot's grid lock covers every thruster and gyro on it. While anyone else holds
+        a write lock, a write whose targets can't be worked out (the game didn't answer a lookup) is refused."""
+        if not self.locks.others_write(caller):
+            return self._approve()
+        try:
+            keys = await self._write_keys(caller, method, params)
+        except TargetsUnknown as e:
+            self.log(f"! Lock: {caller} {method} refused, its targets are unknown ({e})")
+            return {"ok": False, "reason": f"'{method}' refused: couldn't work out what it touches ({e}) while other "
+                                           "jobs hold write locks. Try again."}
+        # After the lookups, and with the reservation, in one synchronous step: a lock taken while they ran is
+        # seen here, and one taken after waits for the reservation.
+        clash = self.locks.write_conflict(keys, caller)
+        if clash is None:
+            return self._approve()
+        key, holder = clash
+        other = self.workers.get(holder)
+        who = f"{other.name} ({other.role})" if other else holder
+        target = key.split(":", 1)[1]
+        if caller == "main":
+            reason = (f"'{method}' refused: {who} holds the write lock on {target}. Steer or cancel that worker "
+                      "instead of changing it yourself.")
+        else:
+            reason = (f"'{method}' refused: {who} holds the write lock on {target}. It isn't yours to change; "
+                      "say so in your RESULT, or ask with request_input.")
+        self.log(f"! Lock: {caller} {method} on {target} refused ({holder} holds it)")
+        return {"ok": False, "reason": reason}
+
+    def _approve(self) -> dict[str, Any]:
+        """An approval with its reservation, and `notAfter`: the wall-clock time (epoch seconds) after which the
+        plugin must refuse the write instead of running it, a little before the reservation expires here."""
+        token = self._reserve()
+        left = self._writes[token][1] - self.clock() - NOT_AFTER_MARGIN_SECONDS
+        return {"ok": True, "reservation": token, "notAfter": round(time.time() + left, 3)}
+
+    def _reserve(self) -> str:
+        """An approved write, in flight until its session says write_done (or WRITE_RESERVATION_SECONDS pass, by
+        when the plugin refuses it as stale if it hasn't run): a write lock taken meanwhile waits for it
+        (_settle_writes), so a write checked before the lock existed can't land after the lock holder started."""
+        self._write_seq += 1
+        token = secrets.token_urlsafe(12)
+        self._writes[token] = (self._write_seq, self.clock() + WRITE_RESERVATION_SECONDS)
+        return token
+
+    def write_done(self, token: str) -> str:
+        self._writes.pop(token, None)
+        self._writes_done.set()
+        return "ok"
+
+    async def _settle_writes(self, upto: int) -> None:
+        """Until every write approved up to reservation `upto` has gone out (or its reservation expired)."""
+        while True:
+            now = self.clock()
+            for token, (_, expires) in list(self._writes.items()):
+                if expires <= now:
+                    del self._writes[token]
+            if not any(seq <= upto for seq, _ in self._writes.values()):
+                return
+            self._writes_done.clear()
+            try:
+                await asyncio.wait_for(self._writes_done.wait(), 0.05)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _write_keys(self, caller: str, method: str, params: dict[str, Any]) -> set[str]:
+        """Lock keys a write touches, expanded the way the game handlers expand them, from the game's current
+        state and never from who holds which lock (so a lock taken while the lookups run is still caught by the
+        conflict check that follows them): its grids and blocks, the members of a named group (`gridId` +
+        `group`), each block's grid (and its name on that grid, for a lock taken by a name the game couldn't
+        place), every grid's whole construct (rotor, piston and hinge subgrids), and for a whole-ship write
+        (flight.set or dock.gear by `gridId`) the blocks of the kinds that operation sets, on the whole
+        construct. Raises TargetsUnknown when a lookup it needs fails."""
+        grid_ids, block_ids = targets.write_targets(params)
+        group = params.get("group")
+        grouped = isinstance(group, str) and bool(group.strip())
+        if grouped:
+            for grid_id in sorted(grid_ids):
+                block_ids |= await self._group_members(grid_id, group.strip())
+        keys: set[str] = set()
+        if not grouped:
+            for kind in targets.whole_grid_types(method, params):
+                for grid_id in sorted(grid_ids):
+                    for block in await self._blocks_of(grid_id, kind):
+                        keys |= self._block_keys(str(block["id"]), str(block.get("gridId") or ""), "",
+                                                 str(block.get("name") or ""))
+        keys |= {lock_key("block", b) for b in block_ids}
+        grids = set(grid_ids)
+        for block_id in sorted(block_ids):
+            info = await self._block_info(block_id)
+            if info is None:
+                continue
+            keys |= self._block_keys(block_id, *info)
+            if info[0]:
+                grids.add(info[0])
+        for grid_id in sorted(grids):
+            for gid, gname in await self._construct(grid_id):
+                keys.add(lock_key("grid", gid))
+                if gname:
+                    keys.add(lock_key("grid", gname))
+        return keys
+
+    @staticmethod
+    def _block_keys(block_id: str, grid_id: str, grid_name: str, name: str) -> set[str]:
+        keys = {lock_key("block", block_id)}
+        if grid_id:
+            keys.add(lock_key("grid", grid_id))
+        if grid_name:
+            keys.add(lock_key("grid", grid_name))
+        if name:
+            keys.add(lock_key("blockname", f"{grid_id or '?'}/{name}"))
+        return keys
+
+    async def _blocks_of(self, grid_id: str, kind: str) -> list[dict[str, Any]]:
+        """Every block of one kind on a grid's whole mechanical construct that the whole-ship handlers would set:
+        they skip blocks the player can't use (access.CanUse, which blocks.list reports as `accessible`), so a
+        lock on one of those must not refuse, say, a release of the thrusters they do clear."""
+        found = await self._lookup("blocks.list", {"gridId": grid_id, "type": kind, "includeSubgrids": True,
+                                                   "limit": 100000})
+        return [b for b in (found or {}).get("blocks") or []
+                if isinstance(b, dict) and b.get("id") and b.get("accessible") is not False]
+
+    async def _lookup(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """A read for check_write. None when the game answered that the target isn't there (or isn't usable): the
+        write would fail the same way. Raises TargetsUnknown when the game didn't answer."""
+        try:
+            found = await asyncio.wait_for(self.bridge.call(method, params), RESOLVE_SECONDS)
+        except BridgeError as e:
+            if e.kind in GONE_KINDS:
+                return None
+            raise TargetsUnknown(f"{method}: {e}") from None
+        except asyncio.TimeoutError:
+            raise TargetsUnknown(f"{method} timed out") from None
+        return found if isinstance(found, dict) else None
+
+    async def _group_members(self, grid_id: str, group: str) -> set[str]:
+        """Ids of the blocks in a group on a grid's terminal system now (matched like the plugin: any case)."""
+        found = await self._lookup("groups.list", {"gridId": grid_id})
+        groups = (found or {}).get("groups")
+        for g in groups if isinstance(groups, list) else []:
+            if isinstance(g, dict) and str(g.get("name") or "").lower() == group.lower():
+                return {str(b["id"]) for b in g.get("blocks") or [] if isinstance(b, dict) and b.get("id")}
+        return set()  # no such group: the game refuses the write too
+
+    async def _construct(self, grid_id: str) -> list[tuple[str, str]]:
+        """A grid's construct now: (id, name) of every grid mechanically linked to it, itself included, from
+        grid.get (the game's own mechanical group, unlike grids.list, which leaves out grids by range or owner).
+        Not cached: a rotor head can attach or detach at any moment."""
+        found = await self._lookup("grid.get", {"gridId": grid_id})
+        grids = [(str(g["id"]), str(g.get("name") or "")) for g in (found or {}).get("grids") or []
+                 if isinstance(g, dict) and g.get("id")]
+        if not any(gid == grid_id for gid, _ in grids):
+            grids.append((grid_id, ""))
+        return grids
+
+    async def _block_info(self, block_id: str) -> tuple[str, str, str] | None:
+        """(grid id, grid name, block name) of a block, cached for a while: flight.set names every thruster and
+        gyro many times a second while docking, and a block never changes grids by itself. None for a block the
+        game says isn't there."""
+        now = self.clock()
+        cached = self._block_cache.get(block_id)
+        if cached is not None and now - cached[0] < BLOCK_CACHE_SECONDS:
+            return cached[1]
+        found = await self._lookup("block.get", {"blockId": block_id})
+        block = (found or {}).get("block")
+        if not isinstance(block, dict):
+            return None
+        info = (str(block.get("gridId") or ""), str((found or {}).get("gridName") or block.get("gridName") or ""),
+                str(block.get("name") or ""))
+        self._block_cache[block_id] = (now, info)
+        return info
 
     # ------------------------------------------------------------------ a worker's tools
 
@@ -710,18 +940,24 @@ def _short(text: str, n: int) -> str:
 
 async def stop_motion(bridge: Bridge | Any, grid_ids: list[str], log: Callable[[str], None] = print) -> None:
     """Best effort, for pilots: autopilot off on every Remote Control, and every thrust and gyro override released,
-    and the dampeners on, on each grid, so the ship comes to a stop."""
+    and the dampeners on, on each grid, so the ship comes to a stop. Every grid and every Remote Control gets its
+    own try: one call that fails (or raises anything at all) never keeps the others running. Never raises."""
     for grid_id in grid_ids:
         try:
             listing = await bridge.call("blocks.list", {"gridId": grid_id, "type": "RemoteControl", "limit": 50})
-            for block in (listing or {}).get("blocks") or []:
+            remotes = [b for b in (listing or {}).get("blocks") or [] if isinstance(b, dict) and b.get("id")]
+        except Exception as e:
+            remotes = []
+            log(f"! Couldn't list the remote controls on {grid_id}: {e}")
+        for block in remotes:
+            try:
                 await bridge.call("rc.stop", {"blockId": block["id"]})
-        except BridgeError as e:
-            log(f"! Couldn't stop the autopilot on {grid_id}: {e}")
+            except Exception as e:
+                log(f"! Couldn't stop the autopilot on {block.get('name') or block['id']} ({grid_id}): {e}")
         try:
             # Dampeners back on, like the docking controller's own stop: it turns them off to manoeuvre.
             await bridge.call("flight.set", {"gridId": grid_id, "release": True, "dampeners": True})
-        except BridgeError as e:
+        except Exception as e:
             log(f"! Couldn't release the flight overrides on {grid_id}: {e}")
 
 

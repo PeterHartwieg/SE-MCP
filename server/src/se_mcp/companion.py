@@ -46,10 +46,13 @@ def soul_path() -> Path:
     return soul_dir() / "SOUL.md"
 
 
-def read_soul() -> str:
-    """The soul, written with the default first if there isn't one yet."""
+def read_soul(create: bool = True) -> str:
+    """The soul, written with the default first if there isn't one yet. `create=False` (read-only sessions)
+    returns the default without writing it."""
     path = soul_path()
     if not path.exists():
+        if not create:
+            return DEFAULT_SOUL
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(DEFAULT_SOUL, encoding="utf-8")
     return path.read_text(encoding="utf-8")

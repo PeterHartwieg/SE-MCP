@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import math
 import os
@@ -96,19 +97,107 @@ class ReadonlyBridge:
         return getattr(self.inner, name)
 
 
+# Bridge errors after which a sent write may still run in the game (it's queued, or the reply was lost).
+UNSETTLED_KINDS = frozenset({"timeout", "disconnected"})
+# Param the plugin takes off every request (HostModule.cs): run it only up to this wall-clock time.
+NOT_AFTER_PARAM = "_notAfter"
+
+
+class CrewGuardBridge:
+    """Wraps a Bridge for a session the runner started (Martin or a worker, see workers.py): before each game
+    write, the runner's worker pool is asked whether it touches a grid or block another session holds a write
+    lock on, and if so the write is refused with a `locked` error. Reads pass straight through. If the runner
+    can't be asked, the write isn't sent either: the locks are enforced, not advisory.
+
+    An approved write holds a reservation until it has gone out (write_done), and a worker taking a write lock
+    waits for the reservations made before it, so the check and the write can't be split by a new lock."""
+
+    def __init__(self, bridge: Bridge, url: str, token: str, post: Callable[..., Awaitable[Any]] | None = None):
+        self.inner, self.url, self.token = bridge, url.rstrip("/"), token
+        self._post = post or self._http_post  # post(op, payload) -> the crew API's JSON reply
+        self._client: Any = None  # one client for the server's life: docking writes many times a second
+
+    async def _http_post(self, op: str, payload: dict[str, Any]) -> Any:
+        import httpx
+
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=10)
+        response = await self._client.post(f"{self.url}/{op}", json=payload,
+                                           headers={"Authorization": f"Bearer {self.token}"})
+        return response.json()
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        if method in READ_METHODS:
+            return await self.inner.call(method, params, **kwargs)
+        try:
+            body = await self._post("check_write", {"method": method, "params": params or {}})
+            verdict = body.get("result") if isinstance(body, dict) else None
+            if not isinstance(verdict, dict):
+                raise ValueError((body or {}).get("error") if isinstance(body, dict) else "bad reply")
+        except Exception as e:
+            raise BridgeError("locked", f"'{method}' not sent: couldn't check the crew's write locks with the "
+                                        f"runner ({e}).") from None
+        if not verdict.get("ok"):
+            raise BridgeError("locked", str(verdict.get("reason") or f"'{method}' refused by a write lock."))
+        reservation = verdict.get("reservation")
+        if verdict.get("notAfter") is not None:
+            # The plugin refuses it on the game thread after this (epoch seconds): however long it was delayed
+            # on the way (a reconnect, a busy queue), it can't run once its reservation has expired.
+            params = {**(params or {}), NOT_AFTER_PARAM: verdict["notAfter"]}
+        try:
+            result = await self.inner.call(method, params, **kwargs)
+        except BridgeError as e:
+            # The game answered (a refusal): it won't run. A timeout or a dropped connection says nothing about
+            # whether it still will, so the reservation is kept until it expires, by when the plugin refuses the
+            # request as stale if it hasn't run yet.
+            if e.kind not in UNSETTLED_KINDS:
+                await self._write_done(reservation)
+            raise
+        # Cancelled while waiting: likewise unknown, kept (the CancelledError just propagates).
+        await self._write_done(reservation)
+        return result
+
+    async def _write_done(self, reservation: Any) -> None:
+        if reservation:
+            with contextlib.suppress(Exception):  # it expires on its own if the runner can't be told
+                await self._post("write_done", {"reservation": reservation})
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
 def readonly_env() -> bool:
     return os.environ.get("SE_MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def create_server(bridge: Bridge | None = None, readonly: bool | None = None) -> MCPServer:
-    """`readonly` (default: the SE_MCP_READONLY environment variable) refuses every game write."""
+def crew_env() -> tuple[str, str] | None:
+    """The runner's crew link (SE_MCP_CREW_URL / SE_MCP_CREW_TOKEN), set for the sessions it starts."""
+    url, token = os.environ.get("SE_MCP_CREW_URL", "").strip(), os.environ.get("SE_MCP_CREW_TOKEN", "").strip()
+    return (url, token) if url and token else None
+
+
+# Tools that write files on disk (the AI's soul, ships' notes): left out of a read-only server.
+FILE_WRITE_TOOLS = frozenset({"write_ship_notes", "write_ai_soul", "use_ai_soul"})
+
+
+def create_server(bridge: Bridge | None = None, readonly: bool | None = None,
+                  crew: tuple[str, str] | None = None) -> MCPServer:
+    """`readonly` (default: the SE_MCP_READONLY environment variable) refuses every game write and leaves out
+    the tools that write the soul or ship notes. `crew` (default: SE_MCP_CREW_URL / SE_MCP_CREW_TOKEN, set by the
+    runner) checks each game write against the worker pool's locks first."""
     bridge = bridge or Bridge()
-    if readonly_env() if readonly is None else readonly:
+    crew = crew if crew is not None else crew_env()
+    if crew is not None:
+        bridge = CrewGuardBridge(bridge, *crew)  # type: ignore[assignment]
+    readonly = readonly_env() if readonly is None else readonly
+    if readonly:
         bridge = ReadonlyBridge(bridge)  # type: ignore[assignment]
     server = MCPServer("space-engineers", instructions=INSTRUCTIONS)
     reminders = notes_mod.Reminders()
 
     def tool(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        if readonly and fn.__name__ in FILE_WRITE_TOOLS:
+            return fn  # a read-only worker doesn't get them at all
         # Text and images only; no structured output schema (it chokes on mixed text + image lists).
         return server.tool(structured_output=False)(_friendly_errors(fn))
 
@@ -1361,6 +1450,9 @@ def create_server(bridge: Bridge | None = None, readonly: bool | None = None) ->
         code is the body of the Program class (no namespace/class/usings); read the se://pb-primer resource
         first if unsure. The old script is backed up to a local file first. run_argument, if given, runs the
         script once after a clean compile."""
+        if readonly:  # refused before the local backup is written, not only once pb.set_code reaches the bridge
+            raise BridgeError("read_only", "'pb.set_code' changes the game; this worker is read-only. Report what "
+                                           "should change and let Martin hand it to a write worker.")
         state = await _pb(block, grid)
         saved = pb.backup(state, state.get("code") or "")
         state = await bridge.call("pb.set_code", {"blockId": state["id"], "code": code})
@@ -2063,7 +2155,8 @@ def create_server(bridge: Bridge | None = None, readonly: bool | None = None) ->
     async def ai_soul() -> str:
         """The in-game AI's soul (SOUL.md): its name, personality, how it talks, and what it has learned about the
         player. Read it before changing it with write_ai_soul."""
-        return f"{companion.read_soul().rstrip()}\n\n(File: {companion.soul_path()})"
+        # A read-only session never creates SOUL.md, not even the default one.
+        return f"{companion.read_soul(create=not readonly).rstrip()}\n\n(File: {companion.soul_path()})"
 
     @tool
     async def write_ai_soul(text: str, append: bool = False) -> str:

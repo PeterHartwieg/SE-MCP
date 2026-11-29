@@ -1620,3 +1620,82 @@ async def test_comms_lost_during_a_long_reply_shows_its_full_fade_after_the_repl
     assert banners(game) == ["Listening", "Answering", "COMMS LOST — NO LINK TO [AI-CORE]", "Listening"]
     lost = next(e for m, p in game.calls if m == "overlay.set" for e in p["elements"] if e["text"].startswith("COMMS"))
     assert lost["ttl"] == CommsBanner.LOST_TTL
+
+
+# ------------------------------------------------------------------------------------------- stuck PTT key
+
+
+def stuck_ptt(**kw) -> tuple[voice.PushToTalk, list[float], list[str]]:
+    now = [0.0]
+    logs: list[str] = []
+    ptt = voice.PushToTalk("v", clock=lambda: now[0], log=logs.append, **kw)
+    return ptt, now, logs
+
+
+async def test_a_missed_key_up_ends_the_hold_after_the_cap_and_frees_the_radio():
+    ptt, now, logs = stuck_ptt(max_hold=60)
+    ptt._loop = asyncio.get_running_loop()
+    ptt.set_held(True)  # pressed at 0; the key-up never reaches the hook
+    now[0] = 59.0
+    assert ptt.held and not logs
+    now[0] = 61.0
+    assert ptt.held is False  # what channel_idle reads: worker news can go out again
+    assert any("held for over 60 s" in line for line in logs)
+    await asyncio.sleep(0)
+    released = await asyncio.wait_for(ptt.wait_release(), 1)
+    assert released == 60.0  # the clip ends at the cap, not whenever someone looked
+    now[0] = 100.0
+    ptt.set_held(True)  # a fresh press later still works
+    assert ptt.held
+
+
+async def test_after_the_cap_the_keys_own_auto_repeat_starts_no_new_hold():
+    ptt, now, _ = stuck_ptt(max_hold=60)
+    ptt._loop = asyncio.get_running_loop()
+    ptt.set_held(True)
+    for t in range(1, 61):  # really held down: the OS repeats key-down
+        now[0] = float(t)
+        ptt.set_held(True)
+    now[0] = 60.5
+    assert ptt.held is False  # capped
+    now[0] = 60.53
+    ptt.set_held(True)  # auto-repeat of the same hold
+    assert ptt.held is False
+    now[0] = 61.0
+    ptt.set_held(False)  # finally let go
+    now[0] = 62.0
+    ptt.set_held(True)  # and pressed again: a new hold
+    assert ptt.held
+
+
+async def test_the_os_key_state_ends_a_hold_whose_key_up_was_missed():
+    down = [True]
+    ptt, now, logs = stuck_ptt(max_hold=60, key_state=lambda: down[0], poll=0.01)
+    ptt._loop = asyncio.get_running_loop()
+    ptt.set_held(True)
+    waiting = asyncio.create_task(ptt.wait_release())
+    await asyncio.sleep(0.05)
+    assert not waiting.done()  # the key really is down
+    down[0] = False  # up, but the hook never said so
+    now[0] = 3.0
+    assert await asyncio.wait_for(waiting, 1) == 3.0
+    assert ptt.held is False and any("missed the 'v' key-up" in line for line in logs)
+
+
+async def test_wait_release_returns_at_the_cap_on_its_own():
+    ptt = voice.PushToTalk("v", max_hold=0.2, poll=0.02, log=lambda _: None)
+    ptt._loop = asyncio.get_running_loop()
+    ptt.set_held(True)
+    pressed = ptt._pressed_at
+    released = await asyncio.wait_for(ptt.wait_release(), 2)
+    assert released == pytest.approx(pressed + 0.2)
+    assert ptt.held is False
+
+
+def test_a_normal_hold_is_untouched_by_the_guard():
+    ptt, now, logs = stuck_ptt(max_hold=60, key_state=lambda: True)
+    ptt.set_held(True)
+    now[0] = 30.0
+    assert ptt.held and ptt.check_stuck() is False
+    ptt.set_held(False)
+    assert ptt.held is False and not logs

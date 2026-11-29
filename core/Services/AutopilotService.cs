@@ -113,12 +113,7 @@ namespace SEMcp.Core.Services
 
         private object Get(JsonObject p) => State(Rc(p));
 
-        private void RequireAutopilot()
-        {
-            dispatcher.RequireWritable();
-            if (!dispatcher.Context.AllowAutopilot)
-                throw new RpcException(ErrorKind.FeatureDisabled, "Autopilot is turned off (allowAutopilot in config.json)");
-        }
+        private void RequireAutopilot() => dispatcher.RequireFlight();
 
         // Replaces the RC's waypoints and engages autopilot, like setting it up in the terminal.
         private object FlyTo(JsonObject p)
@@ -170,6 +165,8 @@ namespace SEMcp.Core.Services
             rc.SetCollisionAvoidance(p.Bool("collisionAvoidance", true));
             rc.SetDockingMode(p.Bool("precision", false));
             rc.SetAutoPilotEnabled(true);
+            // Leased to the calling connection: if it disconnects, the autopilot is switched off (dead-man switch).
+            dispatcher.Flight.Sync(dispatcher.CurrentClient, rc);
 
             Log($"autopilot on '{rc.CustomName}' ({rc.EntityId}): {points.Count} waypoint(s), {flightMode}, enabled={rc.IsAutoPilotEnabled}");
             if (!rc.IsAutoPilotEnabled)
@@ -185,6 +182,7 @@ namespace SEMcp.Core.Services
             dispatcher.RequireWritable();
             var rc = Rc(p);
             rc.SetAutoPilotEnabled(false);
+            dispatcher.Flight.Sync(dispatcher.CurrentClient, rc);
             if (p.Bool("clearWaypoints", false))
                 rc.ClearWaypoints();
             Log($"autopilot off on '{rc.CustomName}' ({rc.EntityId})");
