@@ -2,11 +2,11 @@
 
 Hold the PTT key -> the mic is captured -> OpenAI transcribes it -> the transcript is one more turn in the runner's
 persistent session (all the game tools) -> the reply is spoken with OpenAI (or ElevenLabs) TTS through a radio
-band-pass and squelch click, on the output device of your choice. A HUD banner says what's happening. OpenAI speech
+band-pass and squelch click, on the output device of your choice. A HUD line says what's happening. OpenAI speech
 is streamed: playback starts on its first chunk, through a radio effect that works chunk by chunk.
 
 Audio devices (sounddevice), the key hook (pynput) and the API clients are imported when a call is built, so the
-pure parts here (effects, banners, routing) need none of them.
+pure parts here (effects, HUD, routing) need none of them.
 """
 
 from __future__ import annotations
@@ -813,7 +813,8 @@ class VoiceCall:
                  echo_chat: bool = False):
         self.runner, self.ptt, self.recorder, self.player = runner, ptt, recorder, player
         self.stt, self.tts = stt, tts
-        self.banner = banner or CommsBanner(runner.bridge)
+        # The runner's HUD line: one overlay for chat, voice and the lost-comms signal.
+        self.banner = banner or runner.hud
         self.radio_effect, self.log, self.min_seconds = radio_effect, log, min_seconds
         # --voice-echo-chat: spoken replies and voice errors also go to the in-game chat. Off: voice and HUD only.
         self.echo_chat = echo_chat
@@ -882,7 +883,7 @@ class VoiceCall:
                     self.log(f"! Comms lost: {link.reason}")
                     await gate.lost(until=release)
                     return
-            await self.banner.show("open")
+            await self.banner.show("listening")
             samples, _ = await release
         finally:
             if not release.done():
@@ -892,7 +893,7 @@ class VoiceCall:
             # Leading and trailing silence only slow the upload and the transcription down.
             samples = trim_silence(samples, self.recorder.rate)
         if len(samples) < self.recorder.rate * self.min_seconds:  # a stray tap, or nothing said
-            await self.banner.clear()
+            await self.banner.show("listening")
             return
         await self.converse(samples, self.recorder.rate)
 
@@ -927,7 +928,7 @@ class VoiceCall:
             return
         if not text:
             self.log("(voice: heard nothing)")
-            await self.banner.clear()
+            await self.banner.show("listening")
             return
         event = await self.voice_event()
         event["text"] = text
@@ -935,8 +936,8 @@ class VoiceCall:
         try:
             async with self.runner.turn_lock:
                 # think() rechecks the link right before dispatch: it may have dropped while recording,
-                # transcribing, waiting for a chat turn or updating the HUD.
-                turn = await self.runner.think(event, f"{context_line(event)}\n{text}", progress=self.banner.using)
+                # transcribing, waiting for a chat turn or updating the HUD. Held on Thinking until speak().
+                turn = await self.runner.think(event, f"{context_line(event)}\n{text}", hold=True)
         except ai_core.CommsLost as e:
             assert self.runner.gate is not None
             self.log(f"! Comms lost: {e.link.reason}")
@@ -948,16 +949,16 @@ class VoiceCall:
             return
         reply = spoken_text(turn.reply) or turn.reply.strip()
         if not reply or reply.strip(" .").upper() == SILENT:
-            await self.banner.clear()
+            await self.banner.show("listening")
             return
         self.log(f"< {reply}")
         await self.deliver(event, reply)
 
     def channel_idle(self) -> bool:
-        """Nobody is on the radio: the PTT key isn't held and the banner is clear (no open mic, no turn thinking,
-        nothing transmitting). Background announcements (workers.py) wait for this so they never talk over anyone.
-        The lost-comms and error banners only fade out (they're never cleared), so they count as idle."""
-        return not self.ptt.held and self.banner.state in (None, *CommsBanner.FADING)
+        """Nobody is on the radio: the PTT key isn't held and the HUD says Listening (no turn thinking, nothing
+        being answered). Background announcements (workers.py) wait for this so they never talk over anyone.
+        COMMS LOST only fades out, so it counts as idle too."""
+        return not self.ptt.held and self.banner.state in CommsBanner.IDLE
 
     async def announce(self, event: dict[str, Any], text: str, ready: Ready | None = None,
                        linked: Ready | None = None) -> bool:
@@ -998,9 +999,9 @@ class VoiceCall:
             pass
 
     async def _failed(self, event: dict[str, Any] | None, text: str) -> None:
-        """A voice turn that went wrong: a short red banner (the details are in the terminal), and the notice in
+        """A voice turn that went wrong: back to Listening (the details are in the terminal), and the notice in
         chat with --voice-echo-chat."""
-        await self.banner.show("error")
+        await self.banner.show("listening")
         if self.echo_chat:
             await self._post(event or await self.voice_event(), text)
 
@@ -1024,15 +1025,15 @@ class VoiceCall:
                 spoke = False
                 return False
             # Straight from the check to the audio: the HUD update runs alongside, as on the streamed path.
-            show = asyncio.ensure_future(self.banner.show("transmitting"))
+            show = asyncio.ensure_future(self.banner.show("answering"))
             try:
                 await self.player.play(audio, self.tts.rate)
             finally:
                 await asyncio.gather(show, return_exceptions=True)
             return True
         finally:
-            if spoke:  # an aborted announcement mustn't clear the player's COMMS OPEN banner
-                await self.banner.clear()
+            if spoke:  # an aborted announcement leaves the HUD alone (the player may be keying the mic)
+                await self.banner.show("listening")
 
     async def _play_guarded(self, audio: np.ndarray, rate: int, ready: Ready) -> bool:
         """Buffered audio through an output stream that's opened before `ready` is asked, so the check is the last
@@ -1045,7 +1046,7 @@ class VoiceCall:
             out = await asyncio.shield(opening)
             if not await ready():
                 return False
-            show = asyncio.ensure_future(self.banner.show("transmitting"))
+            show = asyncio.ensure_future(self.banner.show("answering"))
             await out.write(audio)
             played = True
             return True
@@ -1083,7 +1084,7 @@ class VoiceCall:
                         if ready is not None and not await ready():
                             return False
                         # The HUD update runs alongside: a slow game mustn't hold back the first audio.
-                        banner = asyncio.ensure_future(self.banner.show("transmitting"))
+                        banner = asyncio.ensure_future(self.banner.show("answering"))
                         if fx is not None:
                             await out.write(fx.start())
                     await out.write(fx.process(chunk) if fx is not None else chunk)
@@ -1105,7 +1106,7 @@ class VoiceCall:
                 if out is not None:
                     await out.close(drain=drained and not cancelled)
             finally:
-                if banner is not None:  # finish the show before speak() clears the banner
+                if banner is not None:  # finish the show before speak() goes back to Listening
                     await asyncio.gather(banner, return_exceptions=True)
                 if cancelled:  # the stream is closed: now let the shutdown through
                     raise asyncio.CancelledError

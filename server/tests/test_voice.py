@@ -1,4 +1,4 @@
-"""Voice calls: CLI options, push-to-talk, STT/TTS routing, radio FX, HUD banners and the AI-core gate.
+"""Voice calls: CLI options, push-to-talk, STT/TTS routing, radio FX, the HUD line and the AI-core gate.
 OpenAI, ElevenLabs, audio devices and the game are all faked: no network, mic, speakers or keys."""
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import pytest
 
 from se_mcp import ai_core, voice
 from se_mcp.bridge import Bridge
-from se_mcp.runner import CommsBanner, Runner, StatusHud, Turn, build_parser, run_all
+from se_mcp.runner import CommsBanner, Runner, Turn, build_parser, run_all
 
 from .fake_bridge import TOKEN, FakeGame, default_handlers
 from .test_runner import FakeBrain, chat, chats
@@ -319,17 +319,14 @@ def test_build_call_routes_providers_and_needs_keys():
                          env={"OPENAI_API_KEY": "sk-test"}, sd=FakeSD())
 
 
-# ------------------------------------------------------------------------------------------- HUD banner
+# ------------------------------------------------------------------------------------------- HUD line
 
 def test_banner_texts():
     b = CommsBanner(None)
     assert b.text() == ""
-    b.state = "open"
-    assert b.text() == "COMMS OPEN — SPEAK"
-    b.state, b.tool = "thinking", "ship_hud"
-    assert b.text() == "HAB AI: THINKING... (ship hud)"
-    b.state = "transmitting"
-    assert b.text() == "HAB AI: TRANSMITTING"
+    for state, text in (("listening", "Listening"), ("thinking", "Thinking"), ("answering", "Answering")):
+        b.state = state
+        assert b.text() == text
     b.state = "lost"
     assert b.text() == "COMMS LOST — NO LINK TO [AI-CORE]" and b.color() == "#EF5350"
     assert CommsBanner(None, "[HAB]").LABELS["lost"][0].format(tag="[HAB]").endswith("[HAB]")
@@ -345,7 +342,7 @@ def handlers() -> dict:
 
 
 def banners(game: FakeGame) -> list[str]:
-    """Each banner drawn, and '-' each time it was removed."""
+    """Each HUD line drawn, and '-' each time it was removed."""
     out = []
     for method, params in game.calls:
         if method == "overlay.set":
@@ -431,7 +428,7 @@ class FakeTranscriber:
 def make_call(game: FakeGame, brain=None, stt=None, recorder=None, fx: bool = True, gate=None, echo: bool = False):
     bridge = Bridge(port=game.port, token=TOKEN)
     runner = runner_for(bridge, brain)
-    banner = CommsBanner(bridge)
+    banner = runner.hud  # one overlay, shared by the runner, the call and the gate
     call = voice.VoiceCall(runner, FakePtt(), recorder or FakeRecorder(), FakePlayer(), stt or FakeTranscriber(),
                            FakeSpeaker(), banner, radio_effect=fx, log=lambda _: None, echo_chat=echo)
     if gate:
@@ -452,10 +449,9 @@ async def test_a_voice_turn_joins_the_conversation_and_is_spoken_over_the_radio(
     assert chats(game) == []  # voice only: nothing dumped in the chat box
     (samples, rate), = call.player.played
     assert rate == voice.TTS_RATE and samples > voice.TTS_RATE * 0.5  # squelch clicks added
-    assert banners(game) == ["COMMS OPEN — SPEAK", "HAB AI: THINKING...", "HAB AI: THINKING... (ship hud)",
-                             "HAB AI: TRANSMITTING", "-"]
-    # the regular status line also showed the turn
-    assert any(e["id"] == StatusHud.TEXT for m, p in game.calls if m == "overlay.set" for e in p["elements"])
+    # One line, no tool names: Thinking until the reply plays, Answering all through it, then Listening again.
+    assert banners(game) == ["Listening", "Thinking", "Answering", "Listening"]
+    assert {e["id"] for m, p in game.calls if m == "overlay.set" for e in p["elements"]} == {CommsBanner.ID}
 
 
 async def test_voice_while_seated_says_so():
@@ -481,7 +477,7 @@ async def test_a_tap_of_the_key_is_not_a_message():
         call = make_call(game, brain, recorder=FakeRecorder(seconds=0.1))
         await call.on_press()
     assert brain.asked == [] and call.stt.clips == [] and call.player.played == []
-    assert banners(game) == ["COMMS OPEN — SPEAK", "-"]
+    assert banners(game) == ["Listening"]
 
 
 async def test_silence_is_not_sent_to_claude():
@@ -500,7 +496,7 @@ async def test_voice_echo_chat_also_posts_the_spoken_reply():
     assert chats(game) == [("Hab AI", "Hab is at 92% power.")]
 
 
-async def test_a_failed_turn_shows_on_the_hud_not_in_chat():
+async def test_a_failed_turn_goes_back_to_listening_with_details_in_the_terminal():
     brain = FakeBrain(fail=RuntimeError("it took longer than 600s"))
     logged = []
     async with FakeGame(handlers()) as game:
@@ -508,9 +504,7 @@ async def test_a_failed_turn_shows_on_the_hud_not_in_chat():
         call.log = logged.append
         await call.on_press()
     assert chats(game) == [] and call.player.played == []
-    assert banners(game)[-1] == "HAB AI: NO REPLY — SEE TERMINAL"
-    error = [e for m, p in game.calls if m == "overlay.set" for e in p["elements"] if e["id"] == CommsBanner.ID][-1]
-    assert error["ttl"] == CommsBanner.LOST_TTL  # fades on its own
+    assert banners(game) == ["Listening", "Thinking", "Listening"]  # no error line on the HUD
     assert "! it took longer than 600s" in logged
 
 
@@ -520,7 +514,7 @@ async def test_a_failed_turn_with_voice_echo_chat_is_reported_in_chat():
         call = make_call(game, brain, echo=True)
         await call.on_press()
     assert chats(game) == [("Hab AI", "I couldn't answer that: it took longer than 600s")]
-    assert call.player.played == [] and banners(game)[-1] == "HAB AI: NO REPLY — SEE TERMINAL"
+    assert call.player.played == [] and banners(game)[-1] == "Listening"
 
 
 def lost_gate(bridge, banner, call):
@@ -573,12 +567,13 @@ async def test_chat_without_a_link_to_the_core_gets_no_claude_either():
     async with FakeGame(handlers()) as game:
         bridge = Bridge(port=game.port, token=TOKEN)
         runner = runner_for(bridge, brain)
-        runner.gate = ai_core.AiCoreGate(bridge, banner=CommsBanner(bridge), static=static, check=no_link)
+        runner.gate = ai_core.AiCoreGate(bridge, banner=runner.hud, static=static, check=no_link)
         await runner.handle(chat("status?"))
         await runner.handle({"id": 2, "type": "watch", "text": "Suit oxygen low", "context": {}, "data": {}})
     assert brain.asked == [] and played == [True]
     assert chats(game) == [("Hab AI", "[No signal: [AI-CORE] on Mars Hab is unpowered or damaged]")]
-    assert banners(game) == ["COMMS LOST — NO LINK TO [AI-CORE]"]
+    # the chat gets the lost-comms signal; the watch is dropped quietly, back to Listening
+    assert banners(game) == ["Thinking", "COMMS LOST — NO LINK TO [AI-CORE]", "Thinking", "Listening"]
 
 
 async def test_voice_waits_for_a_chat_turn_in_progress():
@@ -621,9 +616,9 @@ async def test_the_call_loop_survives_errors_and_cleans_up():
         with contextlib.suppress(asyncio.CancelledError):
             await task
     assert logged.count("! Voice: TTS down") == 2 and chats(game) == []
-    assert "HAB AI: NO REPLY — SEE TERMINAL" in banners(game)
+    assert "Answering" not in banners(game) and banners(game)[-2] == "Listening"
     assert call.ptt.started and call.ptt.stopped and call.recorder.opened and call.recorder.closed
-    assert banners(game)[-1] == "-"
+    assert banners(game)[-1] == "-"  # removed when the call loop ends
 
 
 async def test_a_tap_of_the_key_with_no_link_plays_no_static():
@@ -710,7 +705,7 @@ async def test_a_failed_transcription_is_reported_in_game_without_details():
         quiet = chats(game)
         call.echo_chat = True
         await call.on_press()
-    assert brain.asked == [] and banners(game)[-1] == "HAB AI: NO REPLY — SEE TERMINAL"
+    assert brain.asked == [] and banners(game)[-1] == "Listening"
     assert quiet == []  # HUD and terminal only by default
     assert chats(game) == [("Hab AI", "[Voice: couldn't transcribe, check the terminal]")]  # --voice-echo-chat
     assert any("Incorrect API key" in line for line in logged)
@@ -751,11 +746,11 @@ async def test_chat_without_a_link_still_answers_when_the_speaker_is_gone():
     async with FakeGame(handlers()) as game:
         bridge = Bridge(port=game.port, token=TOKEN)
         runner = runner_for(bridge)
-        runner.gate = ai_core.AiCoreGate(bridge, banner=CommsBanner(bridge), static=unplugged, check=no_link,
+        runner.gate = ai_core.AiCoreGate(bridge, banner=runner.hud, static=unplugged, check=no_link,
                                          log=lambda _: None)
         await runner.handle(chat("status?"))
     assert chats(game) == [("Hab AI", "[No signal: out of antenna range of Mars Hab]")]
-    assert banners(game) == ["COMMS LOST — NO LINK TO [AI-CORE]"]
+    assert banners(game) == ["Thinking", "COMMS LOST — NO LINK TO [AI-CORE]"]
 
 
 async def test_core_gating_without_voice_plays_static_on_the_output_device():
@@ -814,9 +809,8 @@ async def test_a_brief_tap_is_not_a_call_even_when_the_failed_link_check_is_slow
 async def test_a_link_lost_during_the_hud_update_never_reaches_claude():
     def dropping_gate(bridge, banner, call):
         async def check(bridge, tag):
-            # The world unloads while the "thinking" status line is drawn: the check after it must see that.
-            hud_drawn = any(m == "overlay.set" and any(e["id"] == StatusHud.TEXT for e in p["elements"])
-                            for m, p in game.calls)
+            # The world unloads while the Thinking line is drawn: the check after it must see that.
+            hud_drawn = "Thinking" in banners(game)
             if not hud_drawn:
                 return ai_core.Link(True, "antenna link", via="antenna")
             return ai_core.Link(False, "no link to the game (No world is loaded)")
@@ -889,8 +883,7 @@ async def test_chat_that_loses_its_link_during_the_hud_update_gets_the_lost_comm
         played.append(True)
 
     async def check(bridge, tag):
-        hud_drawn = any(m == "overlay.set" and any(e["id"] == StatusHud.TEXT for e in p["elements"])
-                        for m, p in game.calls)
+        hud_drawn = "Thinking" in banners(game)
         if not hud_drawn:
             return ai_core.Link(True, "antenna link", via="antenna")
         return ai_core.Link(False, "out of antenna range of Mars Hab")
@@ -898,7 +891,7 @@ async def test_chat_that_loses_its_link_during_the_hud_update_gets_the_lost_comm
     async with FakeGame(handlers()) as game:
         bridge = Bridge(port=game.port, token=TOKEN)
         runner = runner_for(bridge, brain)
-        runner.gate = ai_core.AiCoreGate(bridge, banner=CommsBanner(bridge), static=static, check=check)
+        runner.gate = ai_core.AiCoreGate(bridge, banner=runner.hud, static=static, check=check)
         await runner.handle(chat("status?"))
     assert brain.asked == [] and played == [True]
     assert chats(game) == [("Hab AI", "[No signal: out of antenna range of Mars Hab]")]
@@ -1127,7 +1120,7 @@ async def test_a_silent_hold_is_a_stray_tap():
         call = make_call(game, brain, recorder=PaddedRecorder(speech_seconds=0))
         await call.on_press()
     assert call.stt.clips == [] and brain.asked == [] and call.player.played == []
-    assert banners(game) == ["COMMS OPEN — SPEAK", "-"]
+    assert banners(game) == ["Listening"]
 
 
 def test_radio_fx_streams_chunk_by_chunk_like_the_whole_buffer():
@@ -1300,8 +1293,9 @@ async def test_openai_tts_streams_pcm_chunks():
 
 def streaming_call(game, sd, client, fx=True, echo=False):
     bridge = Bridge(port=game.port, token=TOKEN)
-    return voice.VoiceCall(runner_for(bridge, FakeBrain("Copy that.")), FakePtt(), FakeRecorder(),
-                           voice.Player(1, sd), FakeTranscriber(), voice.OpenAISpeaker(client), CommsBanner(bridge),
+    runner = runner_for(bridge, FakeBrain("Copy that."))
+    return voice.VoiceCall(runner, FakePtt(), FakeRecorder(),
+                           voice.Player(1, sd), FakeTranscriber(), voice.OpenAISpeaker(client), runner.hud,
                            radio_effect=fx, log=lambda _: None, echo_chat=echo)
 
 
@@ -1330,7 +1324,7 @@ async def test_streamed_reply_starts_playing_before_the_tts_finishes():
         await wait_for(lambda: sd.outputs and sd.outputs[0].voiced() > CLICK_FRAMES + 2000)
         out, = sd.outputs
         assert client.sent == 1  # the first chunk is already playing while the rest is generated
-        await wait_for(lambda: banners(game)[-1:] == ["HAB AI: TRANSMITTING"])
+        await wait_for(lambda: banners(game)[-1:] == ["Answering"])  # up for the whole reply
         gate.set()
         await task
     assert out.kwargs["samplerate"] == 48000 and out.kwargs["channels"] == 2 and out.kwargs["device"] == 1
@@ -1339,7 +1333,7 @@ async def test_streamed_reply_starts_playing_before_the_tts_finishes():
     assert not np.isnan(frames).any()  # every callback buffer filled, silence where audio hadn't arrived
     assert out.voiced() > len(pcm)  # the voice at 48 kHz (2 x samples) plus the squelch clicks
     assert frames.shape[1] == 2 and float(np.max(np.abs(frames))) <= 0.81
-    assert sd.played == [] and chats(game) == [] and banners(game)[-1] == "-"
+    assert sd.played == [] and chats(game) == [] and banners(game)[-1] == "Listening"
 
 
 async def test_streamed_reply_without_radio_fx_plays_the_clean_audio():
@@ -1363,18 +1357,18 @@ async def test_a_slow_hud_update_does_not_hold_back_the_first_audio():
         real_show = call.banner.show
 
         async def show(state):
-            if state == "transmitting":
+            if state == "answering":
                 await hud.wait()  # the game is busy: the overlay RPC hangs
             await real_show(state)
 
         call.banner.show = show
         task = asyncio.create_task(call.on_press())
         await wait_for(lambda: sd.outputs and sd.outputs[0].voiced() > CLICK_FRAMES + 2000)
-        assert "HAB AI: TRANSMITTING" not in banners(game)  # audio is out while the HUD update is pending
+        assert "Answering" not in banners(game)  # audio is out while the HUD update is pending
         hud.set()
         gate.set()
         await task
-    assert banners(game)[-2:] == ["HAB AI: TRANSMITTING", "-"]  # shown, then cleared after it: never left up
+    assert banners(game)[-2:] == ["Answering", "Listening"]  # shown, then back to Listening: never left up
 
 
 async def test_cancelling_playback_stops_the_device_before_closing_it():
@@ -1389,7 +1383,7 @@ async def test_cancelling_playback_stops_the_device_before_closing_it():
             await task
     out, = sd.outputs
     assert out.events == ["start", "abort", "close"] and out.misuse == []
-    assert banners(game)[-1] == "-"
+    assert banners(game)[-1] == "Listening"
 
 
 async def test_cancelling_while_the_device_opens_still_closes_it():
@@ -1480,7 +1474,7 @@ async def test_a_device_that_stops_mid_reply_is_reported_and_the_next_press_work
         call.ptt.presses.put_nowait(True)
         task = asyncio.create_task(call.run())
         await wait_for(lambda: any(line.startswith("! Voice: the output device stopped") for line in logged))
-        await wait_for(lambda: "HAB AI: NO REPLY — SEE TERMINAL" in banners(game))
+        await wait_for(lambda: banners(game)[-2:] == ["Answering", "Listening"])
         call.ptt.presses.put_nowait(True)  # the next turn plays
         await wait_for(lambda: len(sd.outputs) == 2 and sd.outputs[1].events[-1:] == ["close"])
         task.cancel()

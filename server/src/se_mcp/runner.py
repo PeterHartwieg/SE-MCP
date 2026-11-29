@@ -171,102 +171,34 @@ async def overlay_remove(bridge: Bridge, ids: list[str]) -> None:
         pass
 
 
-class StatusHud:
-    """A small icon and line of text on the player's HUD saying what the AI is doing: listening, thinking, which
-    tool it's using, and how many messages wait. Drawn with the plugin's overlay; refreshed with a ttl, so it
-    disappears on its own if the runner stops."""
-
-    ICON, TEXT = "ai-status-icon", "ai-status-text"
-    COLORS = {"idle": "#8FA3B0B0", "thinking": "#4FC3F7", "tool": "#FFB74D", "error": "#EF5350"}
-    TTL = 75
-
-    # Top-left: clear of the chat box (bottom-left) and the toolbar and ship panels.
-    def __init__(self, bridge: Bridge, x: float = 0.012, y: float = 0.035, clock: Callable[[], float] = time.monotonic):
-        self.bridge, self.x, self.y, self.clock = bridge, x, y, clock
-        self.name = "Suit AI"
-        self.state, self.tool = "idle", None
-        self.started = 0.0
-        self.waiting = 0
-        self.error_until = 0.0
-        # With workers: what they're doing, for the idle line ("coder-1 running").
-        self.crew: Callable[[], str] | None = None
-
-    def text(self) -> str:
-        if self.clock() < self.error_until:
-            line = f"{self.name}: couldn't answer"
-        elif self.state == "idle":
-            line = f"{self.name}: listening"
-            crew = self.crew() if self.crew else ""
-            if crew:
-                line += f" ({crew})"
-        else:
-            seconds = int(self.clock() - self.started)
-            doing = self.tool.replace("_", " ") if self.state == "tool" and self.tool else "thinking"
-            line = f"{self.name}: {doing}... {seconds}s"
-        if self.waiting:
-            line += f" (+{self.waiting} waiting)"
-        return line
-
-    def color(self) -> str:
-        return self.COLORS["error" if self.clock() < self.error_until else self.state]
-
-    async def draw(self) -> None:
-        color = self.color()
-        elements = [
-            {"id": self.ICON, "kind": "icon", "icon": "chat", "x": self.x, "y": self.y, "w": 0.02, "color": color,
-             "ttl": self.TTL},
-            {"id": self.TEXT, "kind": "text", "text": self.text(), "x": self.x + 0.016, "y": self.y - 0.009,
-             "scale": 0.55, "color": color, "background": "#00000060", "ttl": self.TTL},
-        ]
-        await overlay_set(self.bridge, elements)
-
-    async def busy(self, name: str) -> None:
-        self.name, self.state, self.tool, self.started = name, "thinking", None, self.clock()
-        await self.draw()
-
-    def using(self, tool: str) -> None:
-        self.state, self.tool = "tool", tool
-
-    async def idle(self, failed: bool = False) -> None:
-        self.state, self.tool = "idle", None
-        if failed:
-            self.error_until = self.clock() + 10
-        await self.draw()
-
-    async def clear(self) -> None:
-        await overlay_remove(self.bridge, [self.ICON, self.TEXT])
-
-
 class CommsBanner:
-    """The big line across the top of the HUD for voice calls: comms open, the AI thinking (and which tool it's
-    using), transmitting, or the link to the [AI-CORE] lost. Drawn with the same overlay as the status line."""
+    """The AI's one line on the player's HUD: Listening (idle, or the mic keyed), Thinking (transcribing and the
+    turn), Answering (the whole spoken reply), and, rarely, COMMS LOST when the [AI-CORE] link is down. Drawn with
+    the plugin's overlay with a ttl, so it disappears on its own if the runner stops; the runner redraws it now
+    and then (tick). COMMS LOST fades after LOST_TTL and the line goes back to Listening. Error details go to the
+    terminal, not here."""
 
-    ID = "ai-comms-banner"
+    ID = "ai-status"
     LABELS = {
-        "open": ("COMMS OPEN — SPEAK", "#66BB6A"),
-        "thinking": ("HAB AI: THINKING...", "#4FC3F7"),
-        "transmitting": ("HAB AI: TRANSMITTING", "#FFB74D"),
+        "listening": ("Listening", "#8FA3B0B0"),
+        "thinking": ("Thinking", "#4FC3F7"),
+        "answering": ("Answering", "#FFB74D"),
         "lost": ("COMMS LOST — NO LINK TO {tag}", "#EF5350"),
-        "error": ("HAB AI: NO REPLY — SEE TERMINAL", "#EF5350"),
     }
-    # Long enough to outlast a slow turn; each state is removed when it ends. The lost and error banners just fade.
-    TTL = 600
+    TTL = 75
     LOST_TTL = 6
-    FADING = ("lost", "error")
+    # Shown, but nobody is on the radio: background announcements (workers.py) may go ahead.
+    IDLE = (None, "listening", "lost")
 
-    def __init__(self, bridge: Bridge, tag: str = ai_core.DEFAULT_TAG, x: float = 0.5, y: float = 0.16):
-        self.bridge, self.tag, self.x, self.y = bridge, tag, x, y
+    # Top centre: clear of the chat box (bottom-left), the toolbar and the ship panels.
+    def __init__(self, bridge: Bridge, tag: str = ai_core.DEFAULT_TAG, x: float = 0.5, y: float = 0.04,
+                 clock: Callable[[], float] = time.monotonic):
+        self.bridge, self.tag, self.x, self.y, self.clock = bridge, tag, x, y, clock
         self.state: str | None = None
-        self.tool: str | None = None
-        self._redraws: set[asyncio.Task[None]] = set()
+        self.drawn_at = 0.0
 
     def text(self) -> str:
-        if self.state is None:
-            return ""
-        line = self.LABELS[self.state][0].format(tag=self.tag)
-        if self.state == "thinking" and self.tool:
-            line += f" ({self.tool.replace('_', ' ')})"
-        return line
+        return self.LABELS[self.state][0].format(tag=self.tag) if self.state else ""
 
     def color(self) -> str:
         return self.LABELS[self.state][1] if self.state else ""
@@ -274,31 +206,30 @@ class CommsBanner:
     async def draw(self) -> None:
         if self.state is None:
             return
-        ttl = self.LOST_TTL if self.state in self.FADING else self.TTL
+        self.drawn_at = self.clock()
+        ttl = self.LOST_TTL if self.state == "lost" else self.TTL
         await overlay_set(self.bridge, [{
             "id": self.ID, "kind": "text", "text": self.text(), "x": self.x, "y": self.y, "align": "center",
-            "scale": 1.3, "color": self.color(), "background": "#000000A0", "ttl": ttl}])
+            "scale": 0.8, "color": self.color(), "background": "#00000080", "ttl": ttl}])
 
     async def show(self, state: str) -> None:
         if state not in self.LABELS:
             raise ValueError(f"unknown banner state '{state}'")
-        self.state, self.tool = state, None
+        if state == self.state and state != "lost":  # already up (tick keeps it there); COMMS LOST restarts its fade
+            return
+        self.state = state
         await self.draw()
 
-    def using(self, tool: str) -> None:
-        """Progress callback: names the tool in flight on the thinking banner."""
-        if self.state != "thinking" or tool == self.tool:
-            return
-        self.tool = tool
-        try:
-            task = asyncio.get_running_loop().create_task(self.draw())
-        except RuntimeError:
-            return
-        self._redraws.add(task)
-        task.add_done_callback(self._redraws.discard)
+    async def tick(self) -> None:
+        """Back to Listening once COMMS LOST has faded; otherwise a redraw before the ttl runs out."""
+        if self.state == "lost":
+            if self.clock() - self.drawn_at >= self.LOST_TTL:
+                await self.show("listening")
+        elif self.state is not None and self.clock() - self.drawn_at >= self.TTL / 3:
+            await self.draw()
 
     async def clear(self) -> None:
-        self.state, self.tool = None, None
+        self.state = None
         await overlay_remove(self.bridge, [self.ID])
 
 
@@ -394,13 +325,14 @@ class Conversation:
 
 class Runner:
     def __init__(self, bridge: Bridge, brain: Brain, log: Callable[[str], None] = print,
-                 soul: Callable[[], str] = companion.read_soul, status: StatusHud | None = None,
+                 soul: Callable[[], str] = companion.read_soul, hud: CommsBanner | None = None,
                  radio: bool = False, gate: ai_core.AiCoreGate | None = None):
         self.bridge = bridge
         self.brain = brain
         self.log = log
         self.soul = soul
-        self.status = status or StatusHud(bridge)
+        # The one HUD line (Listening / Thinking / Answering / COMMS LOST), shared with the voice call and the gate.
+        self.hud = hud or CommsBanner(bridge)
         self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.radio = radio
         # With --require-ai-core: the AI only answers while the player has a link to its core block.
@@ -408,43 +340,26 @@ class Runner:
         # One turn at a time across chat, events and voice, so they share the conversation in order.
         self.turn_lock = asyncio.Lock()
 
-    async def think(self, event: dict[str, Any], text: str, progress: Progress | None = None) -> Turn:
-        """Ask the brain while the HUD shows it working: elapsed seconds, the tool in use, messages waiting.
-        `progress` is also told each tool's name (the voice banner shows it).
+    async def think(self, event: dict[str, Any], text: str, progress: Progress | None = None,
+                    hold: bool = False) -> Turn:
+        """Ask the brain while the HUD says Thinking; back to Listening after, unless `hold` (a voice turn: the
+        HUD stays on Thinking until the reply is spoken). `progress` is told each tool's name (not shown).
         With --require-ai-core, the link is checked last, right before the brain is asked (after the HUD update,
-        under the caller's turn lock): raises ai_core.CommsLost when the AI can't be reached."""
-        await self.status.busy(ai_name(event, self.soul()))
+        under the caller's turn lock): raises ai_core.CommsLost when the AI can't be reached, leaving the HUD to
+        the caller (COMMS LOST, or back to Listening)."""
+        await self.hud.show("thinking")
+        settle = True
         try:
             lost = await self.link_lost()
-        except Exception:
-            await self.status.idle(True)
-            raise
-        if lost is not None:
-            await self.status.idle()
-            raise ai_core.CommsLost(lost)
-
-        def using(tool: str) -> None:
-            self.status.using(tool)
-            if progress:
-                progress(tool)
-
-        async def tick() -> None:
-            while True:
-                await asyncio.sleep(1)
-                self.status.waiting = self.queue.qsize()
-                await self.status.draw()
-
-        ticker = asyncio.create_task(tick())
-        failed = False
-        try:
-            return await self.brain.ask(text, progress=using)
-        except Exception:
-            failed = True
-            raise
+            if lost is not None:
+                settle = False
+                raise ai_core.CommsLost(lost)
+            turn = await self.brain.ask(text, progress=progress)
+            settle = not hold
+            return turn
         finally:
-            ticker.cancel()
-            self.status.waiting = self.queue.qsize()
-            await self.status.idle(failed)
+            if settle:
+                await self.hud.show("listening")
 
     async def reply(self, event: dict[str, Any], text: str) -> None:
         if self.radio:
@@ -499,6 +414,7 @@ class Runner:
             turn = await self.think(event, event_message(event))
         except ai_core.CommsLost as e:
             self.log(f"! Not passed on, comms lost: {e.link.reason}")
+            await self.hud.show("listening")
             return
         except Exception as e:
             self.log(f"! {e}")
@@ -515,14 +431,14 @@ class Runner:
         return list((result or {}).get("events") or [])
 
     async def poll_forever(self) -> None:
-        """Keeps collecting events while a turn runs, so the HUD can count what's waiting."""
+        """Keeps collecting events while a turn runs, so they queue up in order."""
         waiting = False
         while True:
             try:
                 events = await self.poll_once()
                 if waiting:
                     self.log("Connected to the game; listening.")
-                    await self.status.draw()
+                    await self.hud.draw()
                 waiting = False
             except BridgeError as e:
                 if e.kind == "timeout":
@@ -534,24 +450,20 @@ class Runner:
                 continue
             for event in events:
                 self.queue.put_nowait(event)
-            if events and self.status.state != "idle":
-                self.status.waiting = self.queue.qsize()
-                await self.status.draw()
 
     async def keep_status(self) -> None:
-        """Redraws the idle status now and then, so its ttl doesn't run out while the runner is alive."""
+        """Keeps the HUD line up while the runner is alive (redrawn before its ttl runs out), and puts it back to
+        Listening once COMMS LOST has faded."""
         while True:
-            await asyncio.sleep(StatusHud.TTL / 3)
-            if self.status.state == "idle":
-                await self.status.draw()
+            await asyncio.sleep(1)
+            await self.hud.tick()
 
     async def run(self) -> None:
         tasks = [asyncio.create_task(self.poll_forever()), asyncio.create_task(self.keep_status())]
-        await self.status.draw()
+        await self.hud.show("listening")
         try:
             while True:
                 event = await self.queue.get()
-                self.status.waiting = self.queue.qsize()
                 try:
                     await self.handle(event)
                 except BridgeError as e:
@@ -559,7 +471,7 @@ class Runner:
         finally:
             for task in tasks:
                 task.cancel()
-            await self.status.clear()
+            await self.hud.clear()
 
 
 def code_stamp() -> float:
@@ -782,7 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="play replies clean, without the robotic radio effect and squelch clicks")
     voice.add_argument("--voice-echo-chat", action="store_true",
                        help="also post spoken replies (and voice errors) in the in-game chat as subtitles "
-                            "(default: voice and the HUD banner only)")
+                            "(default: voice and the HUD line only)")
 
     crew = parser.add_argument_group("background workers")
     crew.add_argument("--worker-model", default="opus",
@@ -818,7 +730,6 @@ async def run_all(runner: Runner, call: Any | None = None, pool: Any | None = No
         if pool is not None:
             from .workers import Announcer
             await pool.start()
-            runner.status.crew = pool.summary
             sidecars.append(asyncio.create_task(Announcer(runner, pool, call).run()))
         await runner.run()
     finally:
@@ -858,8 +769,8 @@ def main() -> None:
         pool.bind()  # the port goes in Martin's MCP config before Claude starts
     brain = ClaudeBrain(args.claude, directory, conversation, args.model, args.timeout, log,
                         effort=args.effort, radio=radio, crew=pool.link() if pool else None)
-    runner = Runner(bridge, brain, log, radio=radio)
     banner = CommsBanner(bridge, args.ai_core_tag)
+    runner = Runner(bridge, brain, log, radio=radio, hud=banner)
     call = None
     if args.voice:
         from . import voice
