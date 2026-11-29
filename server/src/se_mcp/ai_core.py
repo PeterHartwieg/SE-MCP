@@ -33,6 +33,14 @@ class Link:
     via: str | None = None  # "seated", "antenna" or "relay" when ok
 
 
+class CommsLost(Exception):
+    """Raised instead of asking the brain when the final link check before a turn fails."""
+
+    def __init__(self, link: Link):
+        super().__init__(link.reason)
+        self.link = link
+
+
 def _is_programmable(block: dict[str, Any]) -> bool:
     return "programmable" in f"{block.get('type', '')} {block.get('displayType', '')}".lower()
 
@@ -81,20 +89,35 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
         context = await bridge.call("player.context", {})
         controlled = (context or {}).get("controlled") or {}
         seat = str(controlled["gridId"]) if controlled.get("gridId") is not None else None
-        heard: list[dict[str, Any]] | None = None
-        for core in working:
-            name = grid_name(core)
+        def reach(core: dict[str, Any]) -> tuple[set[str], set[str]]:
+            """The core's own grids (a ship and its subgrids), and those plus anything docked to it."""
             home = by_id.get(str(core.get("gridId")), {})
             construct = str(home.get("constructId") or core.get("gridId"))
             docked = str(home.get("dockedGroupId") or construct)
             on_grid = {str(core.get("gridId"))} | {i for i, g in by_id.items()
                                                    if str(g.get("constructId") or i) == construct}
-            attached = on_grid | {i for i, g in by_id.items() if str(g.get("dockedGroupId") or i) == docked}
-            if seat is not None and seat in attached:
-                return Link(True, f"seated on {controlled.get('gridName') or name}", core, name, "seated")
+            return on_grid, on_grid | {i for i, g in by_id.items() if str(g.get("dockedGroupId") or i) == docked}
+
+        def seated_link(core: dict[str, Any]) -> Link:
+            name = grid_name(core)
+            return Link(True, f"seated on {controlled.get('gridName') or name}", core, name, "seated")
+
+        # Found before asking the radio, so a failed (optional) radio lookup can't hide the core under the seat.
+        seated = next((c for c in working if seat is not None and seat in reach(c)[1]), None)
+        heard: list[dict[str, Any]] | None = None
+        for core in working:
+            name = grid_name(core)
+            on_grid, _ = reach(core)
+            if core is seated:
+                return seated_link(core)
 
             if heard is None:
-                heard = ((await bridge.call("radio.signals", {})) or {}).get("signals") or []
+                try:
+                    heard = ((await bridge.call("radio.signals", {})) or {}).get("signals") or []
+                except BridgeError:
+                    if seated is not None:
+                        return seated_link(seated)
+                    raise
             # radio.signals lists only what the game relays to the listener; `direct` comes from its receivers.
             for signal in heard:
                 if signal.get("kind") in LINK_KINDS and str(signal.get("entityId")) in on_grid:

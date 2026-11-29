@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import threading
+import time
 import wave
 from types import SimpleNamespace
 
@@ -335,7 +336,7 @@ class FakePtt:
     def start(self, loop):
         self.started = True
 
-    def stop(self):
+    def stop(self, until=None):
         self.stopped = True
 
     async def wait_press(self):
@@ -360,7 +361,7 @@ class FakeRecorder:
     def start(self):
         self.recording = True
 
-    def stop(self):
+    def stop(self, until=None):
         self.recording = False
         return tone(300, RATE, self.seconds)
 
@@ -704,3 +705,68 @@ async def test_core_gating_without_voice_plays_static_on_the_output_device():
     await play()
     (frames, rate, device), = sd.played
     assert device == 2 and rate == 48000 and len(frames) > 48000
+
+
+async def test_audio_captured_after_the_physical_key_up_is_trimmed():
+    now = [100.0]
+    rec = voice.Recorder(sd=FakeSD(), clock=lambda: now[0])
+    rec.rate = 1000
+    ptt = voice.PushToTalk("v", clock=lambda: now[0])
+    ptt._loop = asyncio.get_running_loop()
+    ptt.held = True
+    call = voice.VoiceCall(runner_for(), ptt, rec, FakePlayer(), FakeTranscriber(), FakeSpeaker(), CommsBanner(None),
+                           log=lambda _: None)
+    rec.start()
+    release = asyncio.ensure_future(call._record_until_release())
+    await asyncio.sleep(0)
+    rec.feed(np.full((500, 1), 0.5, dtype=np.float32), at=100.0)  # spoken while held: 100.0 .. 100.5
+    now[0] = 100.4
+    hook = threading.Thread(target=ptt.set_held, args=(False,))  # key-up at 100.4, from the hook's thread
+    hook.start()
+    hook.join()
+    # the mic callback runs after the key-up, before asyncio has handled it
+    rec.feed(np.full((100, 1), 0.1, dtype=np.float32), at=100.5)
+    assert not release.done()
+    samples, released = await asyncio.wait_for(release, 1)
+    assert released == 100.4
+    assert len(samples) == 400 and np.allclose(samples, 0.5)
+
+
+async def test_a_brief_tap_is_not_a_call_even_when_the_failed_link_check_is_slow():
+    class TapPtt(FakePtt):
+        async def wait_release(self):
+            return self.pressed + 0.05  # the key went up 50 ms after it went down
+
+    def slow_lost_gate(bridge, banner, call):
+        async def slow(bridge, tag):
+            await asyncio.sleep(0.4)
+            return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+        return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=slow)
+
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, gate=slow_lost_gate)
+        call.ptt = TapPtt()
+        call.ptt.pressed = time.monotonic()
+        await call.on_press(call.ptt.pressed)
+    assert call.player.played == [] and "COMMS LOST — NO LINK TO [AI-CORE]" not in banners(game)
+
+
+async def test_a_link_lost_during_the_hud_update_never_reaches_claude():
+    def dropping_gate(bridge, banner, call):
+        async def check(bridge, tag):
+            # The world unloads while the "thinking" status line is drawn: the check after it must see that.
+            hud_drawn = any(m == "overlay.set" and any(e["id"] == StatusHud.TEXT for e in p["elements"])
+                            for m, p in game.calls)
+            if not hud_drawn:
+                return ai_core.Link(True, "antenna link", via="antenna")
+            return ai_core.Link(False, "no link to the game (No world is loaded)")
+
+        return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=check)
+
+    brain = FakeBrain()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, gate=dropping_gate)
+        await call.on_press()
+    assert brain.asked == [] and call.tts.said == []
+    assert banners(game)[-1] == "COMMS LOST — NO LINK TO [AI-CORE]"

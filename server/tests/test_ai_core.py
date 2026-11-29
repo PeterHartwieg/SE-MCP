@@ -201,3 +201,21 @@ async def test_static_that_fails_to_play_still_shows_the_banner():
     gate = ai_core.AiCoreGate(None, banner=Banner(), static=unplugged, log=logged.append)
     await gate.lost()
     assert shown == ["lost"] and logged == ["! Couldn't play the static: Device unavailable"]
+
+
+async def test_a_failed_radio_lookup_does_not_hide_the_core_you_are_seated_on():
+    blocks = {HAB: [block("71", "Hab AI [AI-CORE]", HAB)],
+              ROVER: [block("81", "Rover [AI-CORE]", ROVER, type="MyTerminalBlock")]}
+
+    def timeout(_):
+        raise FakeGameError("timeout", "radio.signals timed out")
+
+    seated = {"kind": "Cockpit", "gridId": ROVER, "gridName": "Rover"}
+    link = await check({**handlers(blocks=blocks, controlled=seated), "radio.signals": timeout})
+    assert link.ok and link.via == "seated" and link.core["id"] == "81"
+    # with the radio working, the preferred (programmable) core still wins when it's reachable
+    link = await check(handlers(blocks=blocks, controlled=seated, signals=[signal(HAB)]))
+    assert link.ok and link.via == "antenna" and link.core["id"] == "71"
+    # and without a seat, a failed radio lookup is still no link
+    link = await check({**handlers(blocks=blocks), "radio.signals": timeout})
+    assert not link.ok and "timed out" in link.reason

@@ -374,8 +374,18 @@ class Runner:
 
     async def think(self, event: dict[str, Any], text: str, progress: Progress | None = None) -> Turn:
         """Ask the brain while the HUD shows it working: elapsed seconds, the tool in use, messages waiting.
-        `progress` is also told each tool's name (the voice banner shows it)."""
+        `progress` is also told each tool's name (the voice banner shows it).
+        With --require-ai-core, the link is checked last, right before the brain is asked (after the HUD update,
+        under the caller's turn lock): raises ai_core.CommsLost when the AI can't be reached."""
         await self.status.busy(ai_name(event, self.soul()))
+        try:
+            lost = await self.link_lost()
+        except Exception:
+            await self.status.idle(True)
+            raise
+        if lost is not None:
+            await self.status.idle()
+            raise ai_core.CommsLost(lost)
 
         def using(tool: str) -> None:
             self.status.using(tool)
@@ -448,11 +458,11 @@ class Runner:
 
     async def handle_event(self, event: dict[str, Any]) -> None:
         self.log(f"* {event.get('type')}: {event.get('text')}")
-        if lost := await self.link_lost():
-            self.log(f"! Not passed on, comms lost: {lost.reason}")
-            return
         try:
             turn = await self.think(event, event_message(event))
+        except ai_core.CommsLost as e:
+            self.log(f"! Not passed on, comms lost: {e.link.reason}")
+            return
         except Exception as e:
             self.log(f"! {e}")
             return

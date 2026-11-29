@@ -15,11 +15,13 @@ import asyncio
 import io
 import os
 import threading
+import time
 import wave
 from typing import Any, Awaitable, Callable, Protocol
 
 import numpy as np
 
+from . import ai_core
 from .bridge import BridgeError
 from .runner import SILENT, CommsBanner, Runner, context_line, spoken_text
 
@@ -195,15 +197,17 @@ def resolve_device(spec: str | int | None, kind: str, sd: Any) -> int | None:
 
 
 class Recorder:
-    """The microphone, kept open so the first syllable isn't lost; keeps audio only between start() and stop()."""
+    """The microphone, kept open so the first syllable isn't lost; keeps audio only between start() and stop().
+    Each block is stamped with when it was captured (time.monotonic, the PTT hook's clock), so stop(until=key-up)
+    drops what the mic heard after the key went up but before asyncio got round to stopping the recording."""
 
-    def __init__(self, device: int | None = None, sd: Any = None):
-        self.device, self.sd = device, sd
+    def __init__(self, device: int | None = None, sd: Any = None, clock: Callable[[], float] = time.monotonic):
+        self.device, self.sd, self.clock = device, sd, clock
         self.rate = 16000
         self.stream: Any = None
         self.recording = False
         self._lock = threading.Lock()
-        self._chunks: list[np.ndarray] = []
+        self._chunks: list[tuple[float, np.ndarray]] = []  # (capture time of the first sample, samples)
 
     def open(self) -> None:
         sd = self.sd or _sounddevice()
@@ -218,25 +222,40 @@ class Recorder:
                                          callback=self._callback)
         self.stream.start()
 
-    def _callback(self, indata: np.ndarray, frames: int, time: Any, status: Any) -> None:
-        self.feed(indata)
+    def _callback(self, indata: np.ndarray, frames: int, stream_time: Any, status: Any) -> None:
+        # PortAudio says how long ago the block was captured (input latency); map that onto our clock.
+        try:
+            latency = max(0.0, float(stream_time.currentTime) - float(stream_time.inputBufferAdcTime))
+        except (AttributeError, TypeError, ValueError):
+            latency = len(indata) / self.rate
+        self.feed(indata, at=self.clock() - latency)
 
-    def feed(self, indata: np.ndarray) -> None:
+    def feed(self, indata: np.ndarray, at: float | None = None) -> None:
+        """A block from the mic; `at` is when its first sample was captured (default: the block just ended)."""
         mono = (indata.mean(axis=1) if indata.ndim > 1 else indata).astype(np.float32).copy()
+        if at is None:
+            at = self.clock() - len(mono) / self.rate
         with self._lock:
             if self.recording:
-                self._chunks.append(mono)
+                self._chunks.append((at, mono))
 
     def start(self) -> None:
         with self._lock:
             self._chunks = []
             self.recording = True
 
-    def stop(self) -> np.ndarray:
+    def stop(self, until: float | None = None) -> np.ndarray:
+        """The recording, without anything captured at or after `until` (the physical key-up)."""
         with self._lock:
             self.recording = False
             chunks, self._chunks = self._chunks, []
-        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+        kept = []
+        for at, mono in chunks:
+            if until is not None:
+                mono = mono[:max(0, min(len(mono), int(round((until - at) * self.rate))))]
+            if len(mono):
+                kept.append(mono)
+        return np.concatenate(kept) if kept else np.zeros(0, dtype=np.float32)
 
     def close(self) -> None:
         if self.stream is not None:
@@ -292,14 +311,15 @@ def parse_ptt(spec: str) -> tuple[str, str]:
 
 class PushToTalk:
     """A global key (or mouse button) hook: works while the game has focus. Press and release reach asyncio as
-    an ordered stream; the OS key repeat is ignored."""
+    an ordered stream, each stamped (time.monotonic) when the hook saw it; the OS key repeat is ignored."""
 
-    def __init__(self, spec: str = "v"):
+    def __init__(self, spec: str = "v", clock: Callable[[], float] = time.monotonic):
         self.spec = spec
         self.kind, self.target = parse_ptt(spec)
         self.held = False
+        self.clock = clock
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._queue: asyncio.Queue[bool] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[bool, float]] = asyncio.Queue()
         self._listener: Any = None
 
     def validate(self) -> None:
@@ -331,7 +351,7 @@ class PushToTalk:
             return  # key repeat
         self.held = down
         if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, down)
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, (down, self.clock()))
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -356,16 +376,21 @@ class PushToTalk:
             self._listener.stop()
             self._listener = None
 
-    async def wait_press(self) -> None:
-        """The next fresh press; presses and releases from while the AI was busy are dropped."""
+    async def wait_press(self) -> float:
+        """When the next fresh press happened; presses and releases from while the AI was busy are dropped."""
         while not self._queue.empty():
             self._queue.get_nowait()
-        while not await self._queue.get():
-            pass
+        while True:
+            down, at = await self._queue.get()
+            if down:
+                return at
 
-    async def wait_release(self) -> None:
-        while await self._queue.get():
-            pass
+    async def wait_release(self) -> float:
+        """When the key physically went up (not when asyncio got round to it)."""
+        while True:
+            down, at = await self._queue.get()
+            if not down:
+                return at
 
 
 # ---------------------------------------------------------------------------------------------------- speech services
@@ -456,9 +481,9 @@ class VoiceCall:
             self.ptt.start(asyncio.get_running_loop())
             self.recorder.open()
             while True:
-                await self.ptt.wait_press()
+                pressed = await self.ptt.wait_press()
                 try:
-                    await self.on_press()
+                    await self.on_press(pressed)
                 except BridgeError as e:
                     self.log(f"! Voice: couldn't reach the game: {e}")
                 except Exception as e:  # a bad clip or a TTS hiccup must not end the call loop
@@ -470,17 +495,20 @@ class VoiceCall:
             self.recorder.close()
             await self.banner.clear()
 
-    async def _record_until_release(self) -> np.ndarray:
-        """Stops the recording the moment the key goes up, whatever else (link check, HUD) is still running."""
+    async def _record_until_release(self) -> tuple[np.ndarray, float]:
+        """Stops the recording at key-up, whatever else (link check, HUD) is still running. The clip ends at the
+        physical key-up time from the hook, so audio from before asyncio handled the release is trimmed off."""
+        released: float | None = None
         try:
-            await self.ptt.wait_release()
+            released = await self.ptt.wait_release()
         finally:
-            samples = self.recorder.stop()
-        return samples
+            samples = self.recorder.stop(until=released)
+        return samples, (time.monotonic() if released is None else released)
 
-    async def on_press(self) -> None:
-        loop = asyncio.get_running_loop()
-        pressed = loop.time()
+    async def on_press(self, pressed: float | None = None) -> None:
+        """`pressed`: when the key physically went down (time.monotonic), from the PTT hook."""
+        if pressed is None:
+            pressed = time.monotonic()
         self.recorder.start()
         release = asyncio.ensure_future(self._record_until_release())
         try:
@@ -489,17 +517,20 @@ class VoiceCall:
                 link = await gate.check()
                 if not link.ok:
                     self.recorder.stop()
-                    # A tap of the key (or typing it elsewhere) isn't a call: no static for that.
-                    tap = self.min_seconds - (loop.time() - pressed)
-                    if tap > 0:
-                        done, _ = await asyncio.wait({release}, timeout=tap)
-                        if done:
+                    # A tap of the key (or typing it elsewhere) isn't a call: no static for that. Judged by how
+                    # long the key was held, however long the link check took.
+                    remaining = self.min_seconds - (time.monotonic() - pressed)
+                    if not release.done() and remaining > 0:
+                        await asyncio.wait({release}, timeout=remaining)
+                    if release.done() and not release.cancelled() and release.exception() is None:
+                        _, released = release.result()
+                        if released - pressed < self.min_seconds:
                             return
                     self.log(f"! Comms lost: {link.reason}")
                     await gate.lost(until=release)
                     return
             await self.banner.show("open")
-            samples = await release
+            samples, _ = await release
         finally:
             if not release.done():
                 release.cancel()
@@ -538,22 +569,20 @@ class VoiceCall:
         event = await self.voice_event()
         event["text"] = text
         self.log(f"> {event['context'].get('player')} (voice): {text}")
-        lost = None
         try:
             async with self.runner.turn_lock:
-                # The link may have dropped while recording, transcribing or waiting for a chat turn.
-                lost = await self.runner.link_lost()
-                if lost is None:
-                    turn = await self.runner.think(event, f"{context_line(event)}\n{text}", progress=self.banner.using)
+                # think() rechecks the link right before dispatch: it may have dropped while recording,
+                # transcribing, waiting for a chat turn or updating the HUD.
+                turn = await self.runner.think(event, f"{context_line(event)}\n{text}", progress=self.banner.using)
+        except ai_core.CommsLost as e:
+            assert self.runner.gate is not None
+            self.log(f"! Comms lost: {e.link.reason}")
+            await self.runner.gate.lost()
+            return
         except Exception as e:
             self.log(f"! {e}")
             await self.banner.clear()
             await self._post(event, f"I couldn't answer that: {e}")
-            return
-        if lost is not None:
-            assert self.runner.gate is not None
-            self.log(f"! Comms lost: {lost.reason}")
-            await self.runner.gate.lost()
             return
         reply = spoken_text(turn.reply) or turn.reply.strip()
         if not reply or reply.strip(" .").upper() == SILENT:
