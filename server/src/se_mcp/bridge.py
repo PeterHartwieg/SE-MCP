@@ -109,7 +109,10 @@ class Bridge:
         try:
             self._writer.write((json.dumps(message) + "\n").encode())
             await self._writer.drain()
-            return await asyncio.wait_for(future, timeout)
+            # Not wait_for: on 3.11 it drops a cancel that lands as the reply arrives, so a cancelled caller
+            # (the voice loop, the runner shutting down) carries on as if nothing happened.
+            async with asyncio.timeout(timeout):
+                return await future
         except asyncio.TimeoutError:
             raise BridgeError("timeout", f"'{method}' timed out after {timeout:g}s (game paused or busy?)") from None
         except (ConnectionError, OSError) as e:
