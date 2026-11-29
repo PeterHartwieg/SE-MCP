@@ -198,8 +198,9 @@ def resolve_device(spec: str | int | None, kind: str, sd: Any) -> int | None:
 
 class Recorder:
     """The microphone, kept open so the first syllable isn't lost; keeps audio only between start() and stop().
-    Each block is stamped with when it was captured (time.monotonic, the PTT hook's clock), so stop(until=key-up)
-    drops what the mic heard after the key went up but before asyncio got round to stopping the recording."""
+    Each block is stamped with when it was captured (time.monotonic, the PTT hook's clock), so the clip is cut to
+    the physical press-to-release window: start(since=key-down) drops what a block straddling the press heard
+    before it, and stop(until=key-up) what the mic heard after the key went up but before asyncio stopped it."""
 
     def __init__(self, device: int | None = None, sd: Any = None, clock: Callable[[], float] = time.monotonic):
         self.device, self.sd, self.clock = device, sd, clock
@@ -208,6 +209,7 @@ class Recorder:
         self.recording = False
         self._lock = threading.Lock()
         self._chunks: list[tuple[float, np.ndarray]] = []  # (capture time of the first sample, samples)
+        self._since: float | None = None
 
     def open(self) -> None:
         sd = self.sd or _sounddevice()
@@ -223,11 +225,16 @@ class Recorder:
         self.stream.start()
 
     def _callback(self, indata: np.ndarray, frames: int, stream_time: Any, status: Any) -> None:
-        # PortAudio says how long ago the block was captured (input latency); map that onto our clock.
+        # PortAudio says how long ago the block was captured (input latency); map that onto our clock. Some host
+        # APIs (input-only MME) give zero for both times: then assume the block was captured just before delivery,
+        # so its first sample is one block's duration old.
+        latency = len(indata) / self.rate
         try:
-            latency = max(0.0, float(stream_time.currentTime) - float(stream_time.inputBufferAdcTime))
+            now, adc = float(stream_time.currentTime), float(stream_time.inputBufferAdcTime)
+            if adc > 0 and now >= adc:
+                latency = now - adc
         except (AttributeError, TypeError, ValueError):
-            latency = len(indata) / self.rate
+            pass
         self.feed(indata, at=self.clock() - latency)
 
     def feed(self, indata: np.ndarray, at: float | None = None) -> None:
@@ -239,9 +246,11 @@ class Recorder:
             if self.recording:
                 self._chunks.append((at, mono))
 
-    def start(self) -> None:
+    def start(self, since: float | None = None) -> None:
+        """Starts keeping audio; `since` (the physical key-down) drops anything captured before it."""
         with self._lock:
             self._chunks = []
+            self._since = since
             self.recording = True
 
     def stop(self, until: float | None = None) -> np.ndarray:
@@ -249,10 +258,13 @@ class Recorder:
         with self._lock:
             self.recording = False
             chunks, self._chunks = self._chunks, []
+            since = self._since
         kept = []
         for at, mono in chunks:
             if until is not None:
                 mono = mono[:max(0, min(len(mono), int(round((until - at) * self.rate))))]
+            if since is not None and at < since:
+                mono = mono[min(len(mono), int(round((since - at) * self.rate))):]
             if len(mono):
                 kept.append(mono)
         return np.concatenate(kept) if kept else np.zeros(0, dtype=np.float32)
@@ -318,6 +330,8 @@ class PushToTalk:
         self.kind, self.target = parse_ptt(spec)
         self.held = False
         self.clock = clock
+        # When the hook last saw the key go up, set on its thread: readable before asyncio gets the release.
+        self.last_release: float | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[tuple[bool, float]] = asyncio.Queue()
         self._listener: Any = None
@@ -350,8 +364,11 @@ class PushToTalk:
         if down == self.held:
             return  # key repeat
         self.held = down
+        at = self.clock()
+        if not down:
+            self.last_release = at
         if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, (down, self.clock()))
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, (down, at))
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -509,7 +526,7 @@ class VoiceCall:
         """`pressed`: when the key physically went down (time.monotonic), from the PTT hook."""
         if pressed is None:
             pressed = time.monotonic()
-        self.recorder.start()
+        self.recorder.start(since=pressed)
         release = asyncio.ensure_future(self._record_until_release())
         try:
             gate = self.runner.gate
@@ -520,12 +537,12 @@ class VoiceCall:
                     # A tap of the key (or typing it elsewhere) isn't a call: no static for that. Judged by how
                     # long the key was held, however long the link check took.
                     remaining = self.min_seconds - (time.monotonic() - pressed)
-                    if not release.done() and remaining > 0:
+                    released = self._released_at(release, pressed)
+                    if released is None and remaining > 0:
                         await asyncio.wait({release}, timeout=remaining)
-                    if release.done() and not release.cancelled() and release.exception() is None:
-                        _, released = release.result()
-                        if released - pressed < self.min_seconds:
-                            return
+                        released = self._released_at(release, pressed)
+                    if released is not None and released - pressed < self.min_seconds:
+                        return
                     self.log(f"! Comms lost: {link.reason}")
                     await gate.lost(until=release)
                     return
@@ -539,6 +556,14 @@ class VoiceCall:
             await self.banner.clear()
             return
         await self.converse(samples, self.recorder.rate)
+
+    def _released_at(self, release: asyncio.Future[Any], pressed: float) -> float | None:
+        """When the key went up after `pressed`, if it has: from the release task, or else straight from the hook
+        (its key-up may still be queued behind a stalled event loop)."""
+        if release.done() and not release.cancelled() and release.exception() is None:
+            return release.result()[1]
+        hooked = getattr(self.ptt, "last_release", None)
+        return hooked if hooked is not None and hooked >= pressed else None
 
     async def voice_event(self) -> dict[str, Any]:
         """A chat-like event for the transcript, with where the player is (seated or on foot)."""

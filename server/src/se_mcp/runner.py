@@ -441,14 +441,15 @@ class Runner:
             await self.brain.reset()
             await self.reply(event, "Fresh start. What do you need?")
             return
-        if lost := await self.link_lost():
-            self.log(f"! Comms lost: {lost.reason}")
+        try:
+            # think() checks the link right before the brain is asked (after the HUD update): the one chat gate.
+            turn = await self.think(event, f"{context_line(event)}\n{text}")
+        except ai_core.CommsLost as e:
+            self.log(f"! Comms lost: {e.link.reason}")
             assert self.gate is not None
             await self.gate.lost()
-            await self.reply(event, f"[No signal: {lost.reason}]")
+            await self.reply(event, f"[No signal: {e.link.reason}]")
             return
-        try:
-            turn = await self.think(event, f"{context_line(event)}\n{text}")
         except Exception as e:  # the player should hear about any failure, not just a silent chat
             self.log(f"! {e}")
             await self.reply(event, f"I couldn't answer that: {e}")

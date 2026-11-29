@@ -358,7 +358,7 @@ class FakeRecorder:
     def close(self):
         self.closed = True
 
-    def start(self):
+    def start(self, since=None):
         self.recording = True
 
     def stop(self, until=None):
@@ -608,7 +608,7 @@ async def test_the_clip_ends_at_key_up_even_while_the_link_check_is_pending():
         rec.feed(np.full((500, 1), 0.9, dtype=np.float32))  # before the key went down
         task = asyncio.create_task(call.on_press())
         await checking.wait()
-        rec.feed(np.full((500, 1), 0.5, dtype=np.float32))  # while held
+        rec.feed(np.full((500, 1), 0.5, dtype=np.float32), at=time.monotonic())  # while held
         call.ptt.released.set()
         await asyncio.sleep(0.05)
         rec.feed(np.full((500, 1), 0.1, dtype=np.float32))  # after key-up, the check still pending
@@ -769,4 +769,78 @@ async def test_a_link_lost_during_the_hud_update_never_reaches_claude():
         call = make_call(game, brain, gate=dropping_gate)
         await call.on_press()
     assert brain.asked == [] and call.tts.said == []
+    assert banners(game)[-1] == "COMMS LOST — NO LINK TO [AI-CORE]"
+
+
+async def test_audio_captured_before_the_physical_key_down_is_trimmed():
+    now = [100.0]
+    rec = voice.Recorder(sd=FakeSD(), clock=lambda: now[0])
+    rec.rate = 1000
+    stamp = SimpleNamespace(currentTime=5.5, inputBufferAdcTime=5.0)  # captured 0.5 s before delivery
+    rec.start(since=100.1)  # the key went down at 100.1
+    now[0] = 100.5
+    # one callback straddles key-down: 100 frames from before it, 400 while held
+    rec._callback(np.full((500, 1), 0.5, dtype=np.float32), 500, stamp, None)
+    clip = rec.stop()
+    assert len(clip) == 400
+
+
+async def test_mme_zero_timestamps_keep_every_buffer_of_a_held_clip():
+    now = [100.0]
+    rec = voice.Recorder(sd=FakeSD(), clock=lambda: now[0])
+    rec.rate = 1000
+    zero = SimpleNamespace(currentTime=0.0, inputBufferAdcTime=0.0)  # input-only MME
+    rec.start(since=100.0)
+    for i in range(4):  # a 400 ms hold, four 100-frame buffers delivered as each one fills
+        now[0] = 100.0 + 0.1 * (i + 1)
+        rec._callback(np.full((100, 1), 0.5, dtype=np.float32), 100, zero, None)
+    now[0] = 100.41
+    clip = rec.stop(until=100.4)  # key-up after the last buffer filled
+    assert len(clip) == 400
+
+
+async def test_a_tap_whose_key_up_is_still_queued_plays_no_static():
+    ptt = voice.PushToTalk("v")
+    ptt._loop = asyncio.get_running_loop()
+    ptt.held = True
+
+    def slow_lost_gate(bridge, banner, call):
+        async def slow(bridge, tag):
+            # the key goes up at once (a tap), from the hook's thread, while the check is running
+            hook = threading.Thread(target=ptt.set_held, args=(False,))
+            hook.start()
+            hook.join()
+            time.sleep(0.15)  # the loop is stalled past the minimum hold before the queued key-up is handled
+            return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+        return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=slow)
+
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, gate=slow_lost_gate)
+        call.ptt, call.min_seconds = ptt, 0.1
+        await call.on_press(time.monotonic())
+    assert call.player.played == [] and "COMMS LOST — NO LINK TO [AI-CORE]" not in banners(game)
+
+
+async def test_chat_that_loses_its_link_during_the_hud_update_gets_the_lost_comms_signal():
+    brain = FakeBrain()
+    played = []
+
+    async def static():
+        played.append(True)
+
+    async def check(bridge, tag):
+        hud_drawn = any(m == "overlay.set" and any(e["id"] == StatusHud.TEXT for e in p["elements"])
+                        for m, p in game.calls)
+        if not hud_drawn:
+            return ai_core.Link(True, "antenna link", via="antenna")
+        return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+    async with FakeGame(handlers()) as game:
+        bridge = Bridge(port=game.port, token=TOKEN)
+        runner = runner_for(bridge, brain)
+        runner.gate = ai_core.AiCoreGate(bridge, banner=CommsBanner(bridge), static=static, check=check)
+        await runner.handle(chat("status?"))
+    assert brain.asked == [] and played == [True]
+    assert chats(game) == [("Hab AI", "[No signal: out of antenna range of Mars Hab]")]
     assert banners(game)[-1] == "COMMS LOST — NO LINK TO [AI-CORE]"

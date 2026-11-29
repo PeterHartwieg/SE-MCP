@@ -219,3 +219,42 @@ async def test_a_failed_radio_lookup_does_not_hide_the_core_you_are_seated_on():
     # and without a seat, a failed radio lookup is still no link
     link = await check({**handlers(blocks=blocks), "radio.signals": timeout})
     assert not link.ok and "timed out" in link.reason
+
+
+async def test_a_world_unload_during_the_radio_lookup_is_no_link_even_when_seated():
+    blocks = {HAB: [block("71", "Hab AI [AI-CORE]", HAB)],
+              ROVER: [block("81", "Rover [AI-CORE]", ROVER, type="MyTerminalBlock")]}
+
+    def unloaded(_):
+        raise FakeGameError("no_session", "No world is loaded")
+
+    seated = {"kind": "Cockpit", "gridId": ROVER, "gridName": "Rover"}
+    link = await check({**handlers(blocks=blocks, controlled=seated), "radio.signals": unloaded})
+    assert not link.ok and "No world is loaded" in link.reason
+
+
+async def test_a_radio_timeout_accepts_the_seat_only_after_revalidating_it():
+    blocks = {HAB: [block("71", "Hab AI [AI-CORE]", HAB)],
+              ROVER: [block("81", "Rover [AI-CORE]", ROVER, type="MyTerminalBlock")]}
+    seated = {"kind": "Cockpit", "gridId": ROVER, "gridName": "Rover"}
+    h = handlers(blocks=blocks, controlled=seated)
+    contexts = iter([{"player": "Engineer", "controlled": seated}, {"player": "Engineer", "controlled": {"kind": "Character"}}])
+
+    def timeout(_):
+        raise FakeGameError("timeout", "radio.signals timed out")
+
+    # the player left the seat while the radio lookup timed out
+    link = await check({**h, "radio.signals": timeout, "player.context": lambda p: next(contexts)})
+    assert not link.ok
+
+    # the world unloaded after the radio timed out: the recheck fails, so no link
+    calls = []
+
+    def context_then_gone(p):
+        calls.append(p)
+        if len(calls) > 1:
+            raise FakeGameError("no_session", "No world is loaded")
+        return {"player": "Engineer", "controlled": seated}
+
+    link = await check({**h, "radio.signals": timeout, "player.context": context_then_gone})
+    assert not link.ok and "No world is loaded" in link.reason

@@ -22,6 +22,8 @@ DEFAULT_TAG = "[AI-CORE]"
 OWN_RELATIONS = ("owner", "faction")
 # Signals that carry the core's link to the player.
 LINK_KINDS = ("antenna", "laser")
+# Bridge errors that mean the game itself is gone (world unloaded, plugin reloaded): never a seated link.
+SESSION_LOST = ("no_session", "disconnected", "not_running", "auth")
 
 
 @dataclass
@@ -114,10 +116,14 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
             if heard is None:
                 try:
                     heard = ((await bridge.call("radio.signals", {})) or {}).get("signals") or []
-                except BridgeError:
-                    if seated is not None:
+                except BridgeError as e:
+                    if seated is None or e.kind in SESSION_LOST:
+                        raise
+                    # Only the radio failed (a timeout, say): accept the seat once the game confirms the player
+                    # is still in it and the core still works. Any error there is no link.
+                    if await _still_seated(bridge, tag, seated, seat, by_id):
                         return seated_link(seated)
-                    raise
+                    return Link(False, f"no link to the game ({e})")
             # radio.signals lists only what the game relays to the listener; `direct` comes from its receivers.
             for signal in heard:
                 if signal.get("kind") in LINK_KINDS and str(signal.get("entityId")) in on_grid:
@@ -127,6 +133,20 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
         return Link(False, f"out of antenna range of {grid_name(core)}", core, grid_name(core))
     except BridgeError as e:
         return Link(False, f"no link to the game ({e})")
+
+
+async def _still_seated(bridge: Bridge, tag: str, core: dict[str, Any], seat: str | None,
+                        by_id: dict[str, dict[str, Any]]) -> bool:
+    """Whether the player is still on `seat` and `core` is still working, asked afresh (raises BridgeError)."""
+    context = await bridge.call("player.context", {})
+    controlled = (context or {}).get("controlled") or {}
+    if controlled.get("gridId") is None or str(controlled["gridId"]) != seat:
+        return False
+    home = by_id.get(str(core.get("gridId")))
+    if home is None:
+        return False
+    return any(str(b.get("id")) == str(core.get("id")) and _is_working(b)
+               for b in await find_core(bridge, tag, [home]))
 
 
 class Banner(Protocol):
