@@ -694,10 +694,13 @@ class WorkerPool:
         return keys
 
     async def _blocks_of(self, grid_id: str, kind: str) -> list[dict[str, Any]]:
-        """Every block of one kind on a grid's whole mechanical construct, as the whole-ship handlers walk it."""
+        """Every block of one kind on a grid's whole mechanical construct that the whole-ship handlers would set:
+        they skip blocks the player can't use (access.CanUse, which blocks.list reports as `accessible`), so a
+        lock on one of those must not refuse, say, a release of the thrusters they do clear."""
         found = await self._lookup("blocks.list", {"gridId": grid_id, "type": kind, "includeSubgrids": True,
                                                    "limit": 100000})
-        return [b for b in (found or {}).get("blocks") or [] if isinstance(b, dict) and b.get("id")]
+        return [b for b in (found or {}).get("blocks") or []
+                if isinstance(b, dict) and b.get("id") and b.get("accessible") is not False]
 
     async def _lookup(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
         """A read for check_write. None when the game answered that the target isn't there (or isn't usable): the

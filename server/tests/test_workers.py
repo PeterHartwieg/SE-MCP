@@ -1445,6 +1445,7 @@ class GroupGame(LockGame):
         self.listed = {"1", "2", "3"}
         self.fail: set[str] = set()
         self.pause: asyncio.Event | None = None
+        self.inaccessible: set[str] = set()  # blocks the player can't use (blocks.list `accessible: false`)
 
     def construct(self, grid_id: str) -> list[str]:
         if grid_id == "2":
@@ -1472,7 +1473,8 @@ class GroupGame(LockGame):
             if self.pause is not None:
                 await self.pause.wait()
             grids = self.construct(str(params["gridId"]))
-            return {"blocks": [{"id": b, "name": t, "gridId": self.GRID[b]} for b, t in self.TYPES.items()
+            return {"blocks": [{"id": b, "name": t, "gridId": self.GRID[b], "accessible": b not in self.inaccessible}
+                               for b, t in self.TYPES.items()
                                if self.GRID[b] in grids and params["type"].lower() in t.lower()]}
         return await super().call(method, params, **kwargs)
 
@@ -1707,3 +1709,17 @@ async def test_an_approved_write_carries_its_deadline_to_the_plugin():
         await pool.shutdown()
     host = (Path(__file__).parents[2] / "plugin" / "SEMcp.Host" / "HostModule.cs").read_text(encoding="utf-8")
     assert f'NotAfterParam = "{NOT_AFTER_PARAM}"' in host
+
+
+async def test_a_locked_thruster_the_player_cannot_use_does_not_block_a_release():
+    """FlightService skips blocks without access (access.CanUse): a lock on one mustn't refuse the release of
+    the thrusters it does clear, a safety stop."""
+    hold = asyncio.Event()
+    game = GroupGame()
+    pool, _ = pool_for(game, make=lambda: JobBrain(hold=hold))
+    await pool.spawn("coder", "Tune the rotor head's thruster.", lock_blocks=[T_ROTOR])
+    assert (await pool.check_write("main", "flight.set", {"gridId": "1", "release": True}))["ok"] is False
+    game.inaccessible = {T_ROTOR}  # access revoked: the release won't touch it, only Red's own thruster
+    assert (await pool.check_write("main", "flight.set", {"gridId": "1", "release": True}))["ok"]
+    hold.set()
+    await pool.shutdown()
