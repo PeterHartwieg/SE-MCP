@@ -1,0 +1,568 @@
+"""Voice calls: CLI options, push-to-talk, STT/TTS routing, radio FX, HUD banners and the AI-core gate.
+OpenAI, ElevenLabs, audio devices and the game are all faked: no network, mic, speakers or keys."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import threading
+import wave
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+
+from se_mcp import ai_core, voice
+from se_mcp.bridge import Bridge
+from se_mcp.runner import CommsBanner, Runner, StatusHud, Turn, build_parser
+
+from .fake_bridge import TOKEN, FakeGame, default_handlers
+from .test_runner import FakeBrain, chat, chats
+
+RATE = 16000
+
+
+def tone(freq: float, rate: int = RATE, seconds: float = 0.5, level: float = 0.5) -> np.ndarray:
+    t = np.arange(int(rate * seconds)) / rate
+    return (level * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x))))
+
+
+# ------------------------------------------------------------------------------------------- CLI
+
+def test_voice_options_default_off_and_keep_the_session_defaults():
+    args = build_parser().parse_args([])
+    assert (args.model, args.effort, args.radio, args.idle_reset_hours) == ("opus", "medium", False, 0)
+    assert not args.voice and not args.require_ai_core and not args.list_audio_devices
+    assert (args.ptt, args.stt_model, args.tts_provider, args.radio_fx) == ("v", "gpt-4o-mini-transcribe", "openai", True)
+    assert args.ai_core_tag == "[AI-CORE]" and args.mic_device is None and args.output_device is None
+
+
+def test_voice_options_parse():
+    args = build_parser().parse_args([
+        "--voice", "--ptt", "mouse4", "--mic-device", "3", "--output-device", "Sonar - Aux", "--stt-model",
+        "whisper-1", "--tts-provider", "elevenlabs", "--tts-voice", "abc", "--no-radio-fx", "--require-ai-core",
+        "--ai-core-tag", "[HAB]"])
+    assert args.voice and args.require_ai_core and not args.radio_fx
+    assert (args.ptt, args.mic_device, args.output_device, args.stt_model) == ("mouse4", "3", "Sonar - Aux", "whisper-1")
+    assert (args.tts_provider, args.tts_voice, args.ai_core_tag) == ("elevenlabs", "abc", "[HAB]")
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--tts-provider", "nope"])
+
+
+# ------------------------------------------------------------------------------------------- devices
+
+class FakeSD:
+    """Enough of sounddevice for device listing, lookup and playback."""
+
+    def __init__(self):
+        self.devices = [
+            {"name": "Microphone (Arctis)", "hostapi": 0, "max_input_channels": 1, "max_output_channels": 0,
+             "default_samplerate": 44100.0},
+            {"name": "Headphones (Arctis)", "hostapi": 0, "max_input_channels": 0, "max_output_channels": 2,
+             "default_samplerate": 48000.0},
+            {"name": "SteelSeries Sonar - Aux", "hostapi": 1, "max_input_channels": 0, "max_output_channels": 8,
+             "default_samplerate": 48000.0},
+        ]
+        self.default = SimpleNamespace(device=[0, 1])
+        self.played: list[tuple[np.ndarray, int, object]] = []
+
+    def query_devices(self, device=None, kind=None):
+        if device is None and kind is None:
+            return self.devices
+        if device is None:
+            device = self.default.device[0 if kind == "input" else 1]
+        return self.devices[device]
+
+    def query_hostapis(self):
+        return [{"name": "MME"}, {"name": "Windows WASAPI"}]
+
+    def play(self, frames, rate, device=None, blocking=False):
+        self.played.append((frames, rate, device))
+
+
+def test_list_audio_devices_shows_inputs_and_outputs():
+    text = voice.list_audio_devices(FakeSD())
+    inputs, outputs = text.split("Output devices")
+    assert "*  0  Microphone (Arctis)  [MME, 1 ch, 44100 Hz]" in inputs and "Headphones" not in inputs
+    assert "*  1  Headphones (Arctis)" in outputs and "2  SteelSeries Sonar - Aux  [Windows WASAPI, 8 ch" in outputs
+    assert "Microphone" not in outputs
+
+
+def test_devices_resolve_by_number_or_name():
+    sd = FakeSD()
+    assert voice.resolve_device(None, "output", sd) is None
+    assert voice.resolve_device("2", "output", sd) == 2
+    assert voice.resolve_device("sonar - aux", "output", sd) == 2
+    assert voice.resolve_device("wasapi", "output", sd) == 2
+    assert voice.resolve_device("arctis", "input", sd) == 0
+    with pytest.raises(voice.VoiceSetupError):
+        voice.resolve_device("0", "output", sd)  # a mic is not an output
+    with pytest.raises(voice.VoiceSetupError):
+        voice.resolve_device("nothing like it", "input", sd)
+
+
+def test_player_resamples_and_fills_the_device_channels():
+    sd = FakeSD()
+    voice.Player(2, sd).play_blocking(tone(1000, 24000, 1.0), 24000)
+    frames, rate, device = sd.played[0]
+    assert rate == 48000 and device == 2 and frames.shape == (48000, 2)
+
+
+def test_recorder_keeps_a_short_preroll_and_only_the_held_audio():
+    rec = voice.Recorder(sd=FakeSD(), preroll_seconds=0.1)
+    rec.rate = 1000
+    for _ in range(10):  # 1 s of idle mic, 100 samples a block
+        rec.feed(np.full((100, 1), 0.1, dtype=np.float32))
+    rec.start()
+    rec.feed(np.full((300, 2), 0.5, dtype=np.float32))  # stereo is mixed down
+    clip = rec.stop()
+    assert len(clip) == 100 + 300 and np.allclose(clip[-300:], 0.5)
+    rec.feed(np.ones((100, 1), dtype=np.float32))
+    assert len(rec.stop()) == 0  # nothing kept once released
+
+
+# ------------------------------------------------------------------------------------------- push-to-talk
+
+def test_ptt_key_parsing_and_matching():
+    assert voice.parse_ptt("V") == ("key", "v")
+    assert voice.parse_ptt("mouse4") == ("mouse", "x1") and voice.parse_ptt("mouse5") == ("mouse", "x2")
+    with pytest.raises(voice.VoiceSetupError):
+        voice.parse_ptt(" ")
+    ptt = voice.PushToTalk("v")
+    assert ptt.matches(SimpleNamespace(char="v")) and ptt.matches(SimpleNamespace(char="V"))
+    assert ptt.matches(SimpleNamespace(char="\x16", vk=ord("V")))  # ctrl+v still has the V key code
+    assert not ptt.matches(SimpleNamespace(char="b", vk=ord("B"))) and not ptt.matches(None)
+    f13 = voice.PushToTalk("f13")
+    assert f13.matches(SimpleNamespace(name="f13")) and not f13.matches(SimpleNamespace(char="f"))
+    f13.validate()
+    with pytest.raises(voice.VoiceSetupError):
+        voice.PushToTalk("not_a_key").validate()
+    assert not voice.PushToTalk("mouse4").matches(SimpleNamespace(char="v"))
+
+
+async def test_ptt_ignores_key_repeat_and_stale_presses():
+    ptt = voice.PushToTalk("v")
+    ptt._loop = asyncio.get_running_loop()
+
+    def hook(*downs: bool) -> None:  # from the hook's own thread, like pynput
+        thread = threading.Thread(target=lambda: [ptt.set_held(d) for d in downs])
+        thread.start()
+        thread.join()
+
+    hook(True, False)  # pressed and released while the AI was busy
+    await asyncio.sleep(0)
+    waiting = asyncio.create_task(ptt.wait_press())
+    await asyncio.sleep(0.05)
+    assert not waiting.done()  # the stale press doesn't start a recording
+    hook(True, True, True)  # key repeat
+    await asyncio.wait_for(waiting, 1)
+    assert ptt._queue.empty()
+    released = asyncio.create_task(ptt.wait_release())
+    hook(False)
+    await asyncio.wait_for(released, 1)
+
+
+# ------------------------------------------------------------------------------------------- radio FX
+
+def test_band_pass_keeps_voice_frequencies_only():
+    for freq, kept in ((1000, True), (2500, True), (80, False), (6000, False)):
+        x = tone(freq)
+        ratio = rms(voice.band_pass(x, RATE)) / rms(x)
+        assert (ratio > 0.9) if kept else (ratio < 0.05), (freq, ratio)
+
+
+def test_radio_fx_adds_squelch_clicks_and_limits_the_band():
+    x = tone(1000, 24000) + tone(7000, 24000)
+    out = voice.radio_fx(x, 24000, seed=1)
+    assert len(out) > len(x) and float(np.max(np.abs(out))) <= 0.81
+    click = voice.squelch_click(24000, seed=1)
+    assert np.allclose(out[:len(click)], click)  # opens with the click
+    spectrum = np.abs(np.fft.rfft(out))
+    freqs = np.fft.rfftfreq(len(out), 1 / 24000)
+    assert spectrum[(freqs > 6900) & (freqs < 7100)].max() < 0.05 * spectrum[(freqs > 950) & (freqs < 1050)].max()
+
+
+def test_dead_channel_static_is_quiet_band_limited_noise():
+    noise = voice.dead_channel_static(24000, 1.5, seed=3)
+    assert len(noise) > 24000 and float(np.max(np.abs(noise))) <= 0.9 and rms(noise) > 0.01
+    assert abs(noise[-1]) < 0.01  # dies out, no pop
+
+
+def test_wav_and_pcm_round_trip():
+    x = tone(440, RATE, 0.25)
+    with wave.open(io.BytesIO(voice.wav_bytes(x, RATE))) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()) == (RATE, 1, 2, len(x))
+        back = voice.pcm16_to_float(w.readframes(w.getnframes()))
+    assert np.allclose(back, x, atol=1e-3)
+    assert len(voice.resample(x, RATE, 48000)) == 3 * len(x)
+
+
+# ------------------------------------------------------------------------------------------- STT / TTS
+
+class FakeOpenAI:
+    def __init__(self, text: str = "open the hangar doors", pcm: bytes = b"\x00\x10" * 2400):
+        self.calls: list[tuple[str, dict]] = []
+
+        async def transcribe(**params):
+            self.calls.append(("stt", params))
+            return SimpleNamespace(text=f"  {text} ")
+
+        async def speak(**params):
+            self.calls.append(("tts", params))
+            return SimpleNamespace(content=pcm)
+
+        self.audio = SimpleNamespace(transcriptions=SimpleNamespace(create=transcribe),
+                                     speech=SimpleNamespace(create=speak))
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-mini-transcribe", "whisper-1"])
+async def test_transcription_uploads_the_clip(model):
+    client = FakeOpenAI()
+    wav = voice.wav_bytes(tone(300), RATE)
+    assert await voice.OpenAITranscriber(client, model).transcribe(wav) == "open the hangar doors"
+    (_, params), = client.calls
+    assert params["model"] == model and params["file"] == ("ptt.wav", wav, "audio/wav") and "Space Engineers" in params["prompt"]
+
+
+async def test_openai_tts_acts_the_part_and_returns_pcm():
+    client = FakeOpenAI()
+    audio = await voice.OpenAISpeaker(client).synthesize("Hangar doors open.")
+    (_, params), = client.calls
+    assert params["model"] == "gpt-4o-mini-tts" and params["voice"] == "fable" and params["response_format"] == "pcm"
+    assert params["input"] == "Hangar doors open."
+    assert "British" in params["instructions"] and "Mars habitat radio" in params["instructions"]
+    assert len(audio) == 2400 and np.allclose(audio, 0x1000 / 32768)
+    client.calls.clear()
+    await voice.OpenAISpeaker(client, "tts-1", "onyx").synthesize("x")
+    assert "instructions" not in client.calls[0][1]
+
+
+async def test_elevenlabs_hook_posts_to_the_tts_api():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=b"\x00\x20" * 10)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    audio = await voice.ElevenLabsSpeaker("test-key", http=http).synthesize("Copy that.")
+    await http.aclose()
+    request, = seen
+    assert request.url.path == "/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb"
+    assert request.url.params["output_format"] == "pcm_24000" and request.headers["xi-api-key"] == "test-key"
+    body = json.loads(request.content)
+    assert body["text"] == "Copy that." and body["model_id"] == "eleven_multilingual_v2"
+    assert len(audio) == 10
+
+
+def runner_for(bridge=None, brain=None) -> Runner:
+    return Runner(bridge, brain or FakeBrain(), log=lambda _: None, soul=lambda: "Name: Hab AI\n", radio=True)
+
+
+def test_build_call_routes_providers_and_needs_keys():
+    parse = build_parser().parse_args
+    banner = CommsBanner(None)
+    with pytest.raises(voice.VoiceSetupError, match="OPENAI_API_KEY"):
+        voice.build_call(parse(["--voice"]), runner_for(), banner, env={}, sd=FakeSD())
+    call = voice.build_call(parse(["--voice", "--output-device", "sonar", "--mic-device", "0"]), runner_for(), banner,
+                            env={"OPENAI_API_KEY": "sk-test"}, sd=FakeSD())
+    assert isinstance(call.tts, voice.OpenAISpeaker) and call.tts.model == "gpt-4o-mini-tts"
+    assert call.stt.model == "gpt-4o-mini-transcribe" and call.radio_effect
+    assert call.player.device == 2 and call.recorder.device == 0 and call.ptt.target == "v"
+    assert "gpt-4o-mini-tts/fable" in call.describe()
+    with pytest.raises(voice.VoiceSetupError, match="ELEVENLABS_API_KEY"):
+        voice.build_call(parse(["--voice", "--tts-provider", "elevenlabs"]), runner_for(), banner,
+                         env={"OPENAI_API_KEY": "sk-test"}, sd=FakeSD())
+    call = voice.build_call(parse(["--voice", "--tts-provider", "elevenlabs", "--stt-model", "whisper-1",
+                                   "--no-radio-fx", "--tts-voice", "v1"]), runner_for(), banner,
+                            env={"OPENAI_API_KEY": "sk-test", "ELEVENLABS_API_KEY": "el-test"}, sd=FakeSD())
+    assert isinstance(call.tts, voice.ElevenLabsSpeaker) and call.tts.voice == "v1"
+    assert call.stt.model == "whisper-1" and not call.radio_effect
+    with pytest.raises(voice.VoiceSetupError, match="--ptt"):
+        voice.build_call(parse(["--voice", "--ptt", "bogus_key"]), runner_for(), banner,
+                         env={"OPENAI_API_KEY": "sk-test"}, sd=FakeSD())
+
+
+# ------------------------------------------------------------------------------------------- HUD banner
+
+def test_banner_texts():
+    b = CommsBanner(None)
+    assert b.text() == ""
+    b.state = "open"
+    assert b.text() == "COMMS OPEN — SPEAK"
+    b.state, b.tool = "thinking", "ship_hud"
+    assert b.text() == "HAB AI: THINKING... (ship hud)"
+    b.state = "transmitting"
+    assert b.text() == "HAB AI: TRANSMITTING"
+    b.state = "lost"
+    assert b.text() == "COMMS LOST — NO LINK TO [AI-CORE]" and b.color() == "#EF5350"
+    assert CommsBanner(None, "[HAB]").LABELS["lost"][0].format(tag="[HAB]").endswith("[HAB]")
+
+
+# ------------------------------------------------------------------------------------------- the call
+
+def handlers() -> dict:
+    h = default_handlers(controlling=False)
+    h["overlay.set"] = lambda p: {"set": [e["id"] for e in p["elements"]], "total": 1}
+    h["overlay.remove"] = lambda p: {"removed": len(p["ids"]), "total": 0}
+    return h
+
+
+def banners(game: FakeGame) -> list[str]:
+    """Each banner drawn, and '-' each time it was removed."""
+    out = []
+    for method, params in game.calls:
+        if method == "overlay.set":
+            out += [e["text"] for e in params["elements"] if e["id"] == CommsBanner.ID]
+        elif method == "overlay.remove" and CommsBanner.ID in params["ids"]:
+            out.append("-")
+    return out
+
+
+class FakePtt:
+    def __init__(self):
+        self.started = self.stopped = False
+        self.presses = asyncio.Queue()
+
+    def start(self, loop):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+    async def wait_press(self):
+        await self.presses.get()
+
+    async def wait_release(self):
+        await asyncio.sleep(0)
+
+
+class FakeRecorder:
+    def __init__(self, seconds: float = 1.0):
+        self.rate, self.seconds = RATE, seconds
+        self.opened = self.closed = False
+        self.recording = False
+
+    def open(self):
+        self.opened = True
+
+    def close(self):
+        self.closed = True
+
+    def start(self):
+        self.recording = True
+
+    def stop(self):
+        self.recording = False
+        return tone(300, RATE, self.seconds)
+
+
+class FakePlayer:
+    def __init__(self):
+        self.played: list[tuple[int, int]] = []
+
+    async def play(self, samples, rate):
+        self.played.append((len(samples), rate))
+
+
+class FakeSpeaker:
+    rate = voice.TTS_RATE
+    model, voice = "gpt-4o-mini-tts", "fable"
+
+    def __init__(self):
+        self.said: list[str] = []
+
+    async def synthesize(self, text):
+        self.said.append(text)
+        return tone(1000, self.rate, 0.5)
+
+
+class FakeTranscriber:
+    model = "gpt-4o-mini-transcribe"
+
+    def __init__(self, text: str = "status of the hab?"):
+        self.text, self.clips = text, []
+
+    async def transcribe(self, wav):
+        self.clips.append(wav)
+        return self.text
+
+
+def make_call(game: FakeGame, brain=None, stt=None, recorder=None, fx: bool = True, gate=None):
+    bridge = Bridge(port=game.port, token=TOKEN)
+    runner = runner_for(bridge, brain)
+    banner = CommsBanner(bridge)
+    call = voice.VoiceCall(runner, FakePtt(), recorder or FakeRecorder(), FakePlayer(), stt or FakeTranscriber(),
+                           FakeSpeaker(), banner, radio_effect=fx, log=lambda _: None)
+    if gate:
+        runner.gate = gate(bridge, banner, call)
+    return call
+
+
+async def test_a_voice_turn_joins_the_conversation_and_is_spoken_over_the_radio():
+    brain = FakeBrain("**Hab** is at 92% power.")
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain)
+        await call.on_press()
+
+    asked, = brain.asked
+    assert asked.startswith("[Context: Engineer is on foot in their suit. Sent from push-to-talk radio")
+    assert asked.endswith("\nstatus of the hab?")
+    assert call.tts.said == ["Hab is at 92% power."]  # spoken text, no markdown
+    assert chats(game) == [("Hab AI", "Hab is at 92% power.")]  # also readable in chat
+    (samples, rate), = call.player.played
+    assert rate == voice.TTS_RATE and samples > voice.TTS_RATE * 0.5  # squelch clicks added
+    assert banners(game) == ["COMMS OPEN — SPEAK", "HAB AI: THINKING...", "HAB AI: THINKING... (ship hud)",
+                             "HAB AI: TRANSMITTING", "-"]
+    # the regular status line also showed the turn
+    assert any(e["id"] == StatusHud.TEXT for m, p in game.calls if m == "overlay.set" for e in p["elements"])
+
+
+async def test_voice_while_seated_says_so():
+    brain = FakeBrain("Aye.")
+    h = handlers()
+    h["player.context"] = lambda p: {"player": "Engineer", "controlled": {"kind": "Cockpit", "gridId": "7",
+                                                                         "gridName": "Rover"}}
+    async with FakeGame(h) as game:
+        await make_call(game, brain).on_press()
+    assert "seated in the ship 'Rover' (id 7)" in brain.asked[0]
+
+
+async def test_without_radio_fx_the_reply_plays_clean():
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, fx=False)
+        await call.on_press()
+    assert call.player.played == [(int(voice.TTS_RATE * 0.5), voice.TTS_RATE)]
+
+
+async def test_a_tap_of_the_key_is_not_a_message():
+    brain = FakeBrain()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, recorder=FakeRecorder(seconds=0.1))
+        await call.on_press()
+    assert brain.asked == [] and call.stt.clips == [] and call.player.played == []
+    assert banners(game) == ["COMMS OPEN — SPEAK", "-"]
+
+
+async def test_silence_is_not_sent_to_claude():
+    brain = FakeBrain()
+    async with FakeGame(handlers()) as game:
+        await make_call(game, brain, stt=FakeTranscriber("")).on_press()
+    assert brain.asked == []
+
+
+async def test_a_failed_turn_is_reported_in_chat_and_clears_the_banner():
+    brain = FakeBrain(fail=RuntimeError("it took longer than 600s"))
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain)
+        await call.on_press()
+    assert chats(game) == [("Hab AI", "I couldn't answer that: it took longer than 600s")]
+    assert call.player.played == [] and banners(game)[-1] == "-"
+
+
+def lost_gate(bridge, banner, call):
+    async def no_link(bridge, tag):
+        return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+    return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=no_link)
+
+
+def linked_gate(bridge, banner, call):
+    async def link(bridge, tag):
+        return ai_core.Link(True, "antenna link to Mars Hab", via="antenna")
+
+    return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=link)
+
+
+async def test_no_link_to_the_core_means_static_and_no_claude():
+    brain = FakeBrain()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, gate=lost_gate)
+        await call.on_press()
+    assert brain.asked == [] and call.stt.clips == [] and call.tts.said == []
+    assert banners(game) == ["COMMS LOST — NO LINK TO [AI-CORE]"]  # fades on its own (short ttl)
+    lost = next(e for m, p in game.calls if m == "overlay.set" for e in p["elements"] if e["id"] == CommsBanner.ID)
+    assert lost["color"] == "#EF5350" and lost["ttl"] == CommsBanner.LOST_TTL
+    (samples, rate), = call.player.played  # the dead-channel static
+    assert rate == voice.TTS_RATE and samples > voice.TTS_RATE
+    assert not call.recorder.recording
+
+
+async def test_with_a_link_to_the_core_the_call_goes_through():
+    brain = FakeBrain("Copy.")
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, gate=linked_gate)
+        await call.on_press()
+    assert len(brain.asked) == 1 and call.tts.said == ["Copy."]
+
+
+async def test_chat_without_a_link_to_the_core_gets_no_claude_either():
+    brain = FakeBrain()
+    played = []
+
+    async def static():
+        played.append(True)
+
+    async def no_link(bridge, tag):
+        return ai_core.Link(False, "[AI-CORE] on Mars Hab is unpowered or damaged")
+
+    async with FakeGame(handlers()) as game:
+        bridge = Bridge(port=game.port, token=TOKEN)
+        runner = runner_for(bridge, brain)
+        runner.gate = ai_core.AiCoreGate(bridge, banner=CommsBanner(bridge), static=static, check=no_link)
+        await runner.handle(chat("status?"))
+        await runner.handle({"id": 2, "type": "watch", "text": "Suit oxygen low", "context": {}, "data": {}})
+    assert brain.asked == [] and played == [True]
+    assert chats(game) == [("Hab AI", "[No signal: [AI-CORE] on Mars Hab is unpowered or damaged]")]
+    assert banners(game) == ["COMMS LOST — NO LINK TO [AI-CORE]"]
+
+
+async def test_voice_waits_for_a_chat_turn_in_progress():
+    order = []
+
+    class SlowBrain(FakeBrain):
+        async def ask(self, text, progress=None):
+            order.append(("start", text.rsplit("\n", 1)[1]))
+            await asyncio.sleep(0.2)
+            order.append(("end", text.rsplit("\n", 1)[1]))
+            return Turn("ok")
+
+    brain = SlowBrain()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain)
+        chat_turn = asyncio.create_task(call.runner.handle(chat("typed")))
+        await asyncio.sleep(0.05)
+        await call.on_press()
+        await chat_turn
+    assert order == [("start", "typed"), ("end", "typed"), ("start", "status of the hab?"), ("end", "status of the hab?")]
+
+
+async def test_the_call_loop_survives_errors_and_cleans_up():
+    class BrokenSpeaker(FakeSpeaker):
+        async def synthesize(self, text):
+            raise RuntimeError("TTS down")
+
+    logged = []
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, FakeBrain("Hello."))
+        call.tts, call.log = BrokenSpeaker(), logged.append
+        task = asyncio.create_task(call.run())
+        await call.ptt.presses.put(True)
+        await call.ptt.presses.put(True)
+        for _ in range(100):
+            if len(logged) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert logged.count("! Voice: TTS down") == 2
+    assert call.ptt.started and call.ptt.stopped and call.recorder.opened and call.recorder.closed
+    assert banners(game)[-1] == "-"

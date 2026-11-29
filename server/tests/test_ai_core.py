@@ -1,0 +1,164 @@
+"""The [AI-CORE] link check: a powered tagged block on the player's grids, and a seat on it or antenna range."""
+
+from __future__ import annotations
+
+from se_mcp import ai_core
+from se_mcp.bridge import Bridge
+
+from .fake_bridge import TOKEN, FakeGame, FakeGameError
+
+HAB, ROVER, ARM, PIRATE = "500", "600", "501", "900"
+
+
+def grid(id: str, name: str, relation: str = "owner", construct: str | None = None, docked: str | None = None) -> dict:
+    return {"id": id, "name": name, "relation": relation, "accessible": relation != "enemy",
+            "constructId": construct or id, "dockedGroupId": docked or construct or id}
+
+
+def block(id: str, name: str, grid_id: str, type: str = "MyProgrammableBlock", working: bool = True,
+          functional: bool = True) -> dict:
+    return {"id": id, "name": name, "type": type, "displayType": type.removeprefix("My"), "gridId": grid_id,
+            "enabled": True, "functional": functional, "working": working}
+
+
+def signal(entity: str, kind: str = "antenna", direct: bool = True, distance: float = 800, radius: float = 2000) -> dict:
+    return {"antennaId": "a" + entity, "entityId": entity, "name": "Hab Antenna", "kind": kind, "direct": direct,
+            "distance": distance, "radius": radius, "relation": "owner"}
+
+
+def handlers(grids=None, blocks=None, controlled=None, signals=None) -> dict:
+    grids = grids if grids is not None else [grid(HAB, "Mars Hab", construct=HAB), grid(ROVER, "Rover")]
+    blocks = blocks if blocks is not None else {HAB: [block("71", "Hab AI [AI-CORE]", HAB)]}
+    sigs = signals if signals is not None else []
+
+    def blocks_list(p: dict) -> dict:
+        found = [b for b in blocks.get(p["gridId"], []) if p["nameContains"].lower() in b["name"].lower()]
+        return {"total": len(found), "offset": 0, "blocks": found}
+
+    return {
+        "grids.list": lambda p: {"range": 50000, "grids": grids},
+        "blocks.list": blocks_list,
+        "player.context": lambda p: {"player": "Engineer", "controlled": controlled or {"kind": "Character"}},
+        "radio.signals": lambda p: {"listener": "Engineer", "listenerKind": "suit", "signals": sigs},
+    }
+
+
+async def check(h: dict, tag: str = ai_core.DEFAULT_TAG) -> ai_core.Link:
+    async with FakeGame(h) as game:
+        return await ai_core.check_link(Bridge(port=game.port, token=TOKEN), tag)
+
+
+async def test_seated_on_the_core_grid_is_linked_without_antennas():
+    link = await check(handlers(controlled={"kind": "Cockpit", "gridId": HAB, "gridName": "Mars Hab"}))
+    assert link.ok and link.via == "seated" and link.grid == "Mars Hab" and link.core["id"] == "71"
+
+
+async def test_a_ship_docked_to_the_core_grid_counts_as_attached():
+    grids = [grid(HAB, "Mars Hab", docked="D"), grid(ROVER, "Rover", docked="D")]
+    link = await check(handlers(grids=grids, controlled={"kind": "Cockpit", "gridId": ROVER, "gridName": "Rover"}))
+    assert link.ok and link.via == "seated"
+
+
+async def test_on_foot_in_range_of_the_core_antenna():
+    link = await check(handlers(signals=[signal(ROVER), signal(HAB)]))
+    assert link.ok and link.via == "antenna" and "Mars Hab" in link.reason
+
+
+async def test_heard_only_through_a_relay():
+    link = await check(handlers(signals=[signal(HAB, direct=False, distance=90000, radius=50000)]))
+    assert link.ok and link.via == "relay"
+
+
+async def test_an_antenna_on_a_subgrid_of_the_core_ship_counts():
+    grids = [grid(HAB, "Mars Hab", construct=HAB), grid(ARM, "Mars Hab arm", construct=HAB)]
+    link = await check(handlers(grids=grids, signals=[signal(ARM)]))
+    assert link.ok and link.via == "antenna"
+
+
+async def test_out_of_antenna_range_loses_comms():
+    link = await check(handlers(signals=[signal(ROVER), signal(HAB, distance=2500, radius=2000)]))
+    assert not link.ok and link.reason == "out of antenna range of Mars Hab"
+
+
+async def test_beacons_and_suits_do_not_carry_the_link():
+    link = await check(handlers(signals=[signal(HAB, kind="beacon"), signal(HAB, kind="suit")]))
+    assert not link.ok
+
+
+async def test_an_unpowered_core_loses_comms_even_when_seated():
+    blocks = {HAB: [block("71", "Hab AI [AI-CORE]", HAB, working=False)]}
+    link = await check(handlers(blocks=blocks, controlled={"kind": "Cockpit", "gridId": HAB}))
+    assert not link.ok and link.reason == "[AI-CORE] on Mars Hab is unpowered or damaged"
+
+
+async def test_a_destroyed_core_loses_comms():
+    blocks = {HAB: [block("71", "Hab AI [AI-CORE]", HAB, working=False, functional=False)]}
+    assert not (await check(handlers(blocks=blocks, signals=[signal(HAB)]))).ok
+
+
+async def test_a_working_core_wins_over_a_broken_one_and_programmable_blocks_first():
+    blocks = {HAB: [block("70", "Old [AI-CORE]", HAB, working=False),
+                    block("72", "[AI-CORE] light", HAB, type="MyInteriorLight"),
+                    block("71", "Hab AI [AI-CORE]", HAB)]}
+    link = await check(handlers(blocks=blocks, signals=[signal(HAB)]))
+    assert link.ok and link.core["id"] == "71"
+
+
+async def test_no_tagged_block_loses_comms():
+    link = await check(handlers(blocks={HAB: [block("71", "Hab AI", HAB)]}, signals=[signal(HAB)]))
+    assert not link.ok and link.reason == "no block named [AI-CORE] on your grids"
+
+
+async def test_a_core_on_an_enemy_grid_is_not_yours():
+    grids = [grid(PIRATE, "Pirate Base", relation="enemy")]
+    link = await check(handlers(grids=grids, blocks={PIRATE: [block("9", "[AI-CORE]", PIRATE)]},
+                                signals=[signal(PIRATE)]))
+    assert not link.ok
+
+
+async def test_faction_grids_and_a_custom_tag():
+    grids = [grid(HAB, "Mars Hab", relation="faction")]
+    blocks = {HAB: [block("71", "Hab <JARVIS>", HAB)]}
+    link = await check(handlers(grids=grids, blocks=blocks, signals=[signal(HAB)]), tag="<jarvis>")
+    assert link.ok
+
+
+async def test_no_game_means_no_link():
+    def down(_):
+        raise FakeGameError("no_session", "No world is loaded")
+
+    link = await check({**handlers(), "grids.list": down})
+    assert not link.ok and "No world is loaded" in link.reason
+
+
+async def test_the_gate_shows_the_lost_banner_and_plays_static_while_held():
+    shown, played, released = [], [], []
+
+    class Banner:
+        async def show(self, state):
+            shown.append(state)
+
+    async def static():
+        played.append(True)
+
+    async def release():
+        released.append(True)
+
+    async def lost_link(bridge, tag):
+        return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+    gate = ai_core.AiCoreGate(None, banner=Banner(), static=static, check=lost_link)
+    assert not (await gate.check()).ok and gate.last.reason.startswith("out of")
+    await gate.lost(until=release())
+    assert shown == ["lost"] and played == [True] and released == [True]
+
+
+async def test_the_gate_without_a_speaker_only_shows_the_banner():
+    shown = []
+
+    class Banner:
+        async def show(self, state):
+            shown.append(state)
+
+    await ai_core.AiCoreGate(None, banner=Banner()).lost()
+    assert shown == ["lost"]

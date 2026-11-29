@@ -229,6 +229,57 @@ Options:
 | `--radio` | off | Ask for 1-2 spoken radio-style sentences and flatten markdown or lists in replies, ready for voice playback |
 | `--timeout <seconds>` | `600` | How long one answer may take before it gives up |
 | `--claude <path>` | `claude` on PATH | Path to the Claude Code program if it isn't on PATH |
+| `--voice` | off | Push-to-talk voice calls into the same conversation (see [Voice calls](#voice-calls)) |
+| `--require-ai-core` | off | Only answer while you have a link to a powered `[AI-CORE]` block (see [The AI core](#the-ai-core)) |
+
+### Voice calls
+
+With `--voice` you talk to the AI over a push-to-talk radio. Hold the key, speak, let go: OpenAI transcribes the clip, the transcript goes into the **same** conversation as `/ai` chat (same session, same game tools), and the reply is spoken back in a calm, dryly witty British shipboard-AI voice through a radio filter. The reply also appears in chat. `--voice` turns on `--radio` replies; the model, effort and session settings stay as above.
+
+1. **Get an OpenAI API key** at [platform.openai.com](https://platform.openai.com/api-keys) and set it in the terminal you start the runner from. Keep it out of files in this repo.
+   ```powershell
+   $env:OPENAI_API_KEY = "sk-..."   # PowerShell; use setx OPENAI_API_KEY ... to keep it
+   ```
+2. **Pick your audio devices:** `uv run se-mcp-runner --list-audio-devices` prints every input and output with a number. Pass the number or part of the name.
+3. **Start it:**
+   ```bash
+   uv run se-mcp-runner --voice --mic-device "Arctis Nova" --output-device "Sonar - Aux"
+   ```
+
+In game, hold **V** (or your `--ptt` key) and speak. The HUD shows a banner across the top: `COMMS OPEN — SPEAK` while the key is down, `HAB AI: THINKING...` (with the tool in use) while it works, and `HAB AI: TRANSMITTING` while it talks.
+
+The key hook is global, so the key also reaches the game and any window you're typing in (V toggles the camera view in Space Engineers by default). Unbind it in the game's controls, or pick a free key: `--ptt f13`, `--ptt ctrl_r`, or a side mouse button with `--ptt mouse4` / `mouse5`.
+
+**Streaming (SteelSeries Sonar / OBS):** play the AI on its own channel so it gets its own OBS track. In Sonar, route nothing else to one channel (Aux or Media, say). Pass that channel's output with `--output-device "Sonar - Aux"` (check the exact name with `--list-audio-devices`). In OBS, add an *Application Audio Capture* or *Audio Output Capture* source for that Sonar channel, and turn on a separate track for it under *Advanced Audio Properties*. Shared-mode devices (MME, DirectSound, WASAPI) are the safest to pick. WDM-KS entries work only at the device's own sample rate.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--ptt <key>` | `v` | Push-to-talk: a letter, a key name (`f13`, `ctrl_r`, `caps_lock`, ...), or `mouse4`/`mouse5` |
+| `--mic-device <n or name>` | system default | Microphone to record from |
+| `--output-device <n or name>` | system default | Where spoken replies (and static) play |
+| `--list-audio-devices` | | Print input and output devices and exit |
+| `--stt-model <name>` | `gpt-4o-mini-transcribe` | OpenAI transcription model; `whisper-1` works too |
+| `--tts-provider <name>` | `openai` | `openai` (`gpt-4o-mini-tts`) or `elevenlabs` (needs `ELEVENLABS_API_KEY`; transcription still uses OpenAI) |
+| `--tts-voice <name>` | `fable` / ElevenLabs "George" | The voice: an OpenAI voice name, or an ElevenLabs voice id |
+| `--tts-model <name>` | per provider | The speech model, e.g. `eleven_flash_v2_5` for lower latency on ElevenLabs |
+| `--no-radio-fx` | radio FX on | Play replies clean, without the 300–3400 Hz radio band-pass and squelch click |
+
+OpenAI bills transcription and speech per use on your API account; this is separate from the Claude plan that does the thinking.
+
+### The AI core
+
+With `--require-ai-core`, the AI is a physical thing in your world rather than a voice in your suit: it lives in a block named `[AI-CORE]` (set your own tag with `--ai-core-tag`) and you can only reach it over the antenna network. Before each message it checks the game:
+
+1. A **working** block whose name contains `[AI-CORE]` is on a grid you or your faction own. A programmable block is the natural choice; any powered terminal block works.
+2. You are **seated** on that grid (or on a ship docked to it), **or** your suit or ship **hears one of that grid's antennas**, directly or relayed through other antennas you own.
+
+If either fails, Claude isn't asked. You get a red `COMMS LOST — NO LINK TO [AI-CORE]` banner and dead-channel static (with `--voice`), and `/ai` chat gets a `[No signal: ...]` line. Watch events are skipped while the link is down.
+
+To set it up:
+- **Build the core:** place a programmable block in your base and rename it, e.g. `Hab AI [AI-CORE]`. Keep it powered and undamaged. Turning it off or grinding it down cuts the AI off.
+- **Add an antenna on the same grid:** turn it on with **broadcasting** enabled. Your suit hears it inside its broadcast radius, so set the radius to how far you want to roam (up to 50 km on a large grid). It's only "in range" while it's powered.
+- **Go further with relays:** put antennas on your ships or on relay stations. When the base antenna reaches the relay and the relay reaches you, the link holds. The same rule as the HUD's antenna signals.
+- `[AI-CORE]` grids are searched within the plugin's `maxRangeMeters`, so keep the core within that distance of where you play.
 
 ### What it can and can't do
 
