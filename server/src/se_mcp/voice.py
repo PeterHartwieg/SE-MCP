@@ -203,7 +203,9 @@ class Recorder:
     """The microphone, kept open so the first syllable isn't lost; keeps audio only between start() and stop().
     Each block is stamped with when it was captured (time.monotonic, the PTT hook's clock), so the clip is cut to
     the physical press-to-release window: start(since=key-down) drops what a block straddling the press heard
-    before it, and stop(until=key-up) what the mic heard after the key went up but before asyncio stopped it."""
+    before it, and stop(until=key-up) what the mic heard after the key went up but before asyncio stopped it.
+    Inputs without timestamps can't show how late a buffer arrives, so start() reopens their stream instead: a
+    stream opened after the press holds nothing from before it."""
 
     def __init__(self, device: int | None = None, sd: Any = None, clock: Callable[[], float] = time.monotonic):
         self.device, self.sd, self.clock = device, sd, clock
@@ -215,18 +217,30 @@ class Recorder:
         self._since: float | None = None
         self._frames = 0  # samples delivered since the stream opened, for inputs without timestamps
         self._anchors: deque[tuple[int, float]] = deque()  # (frames so far, latest possible stream start)
+        self.untimed = False  # the input gave no capture timestamps
+        self._generation = 0  # callbacks from a stream closed since are ignored
+
 
     def open(self) -> None:
         sd = self.sd or _sounddevice()
         info = sd.query_devices(self.device, "input")
         self.rate = int(info["default_samplerate"])
+        self._generation += 1
+        generation = self._generation
+        self._frames = 0
+        self._anchors.clear()
+
+        def callback(indata: np.ndarray, frames: int, stream_time: Any, status: Any) -> None:
+            if generation == self._generation:
+                self._callback(indata, frames, stream_time, status)
+
         try:
             self.stream = sd.InputStream(device=self.device, samplerate=self.rate, channels=1, dtype="float32",
-                                         callback=self._callback)
+                                         callback=callback)
         except Exception:  # some drivers want their own channel count; mix down instead
             self.stream = sd.InputStream(device=self.device, samplerate=self.rate,
                                          channels=int(info["max_input_channels"]), dtype="float32",
-                                         callback=self._callback)
+                                         callback=callback)
         self.stream.start()
 
     def _callback(self, indata: np.ndarray, frames: int, stream_time: Any, status: Any) -> None:
@@ -240,6 +254,7 @@ class Recorder:
                 return
         except (AttributeError, TypeError, ValueError):
             pass
+        self.untimed = True
         if getattr(status, "input_overflow", False):
             self._anchors.clear()  # frames were lost: the count no longer matches the clock
         self.feed(indata, at=self._frame_clock(len(indata), delivered))
@@ -271,6 +286,11 @@ class Recorder:
 
     def start(self, since: float | None = None) -> None:
         """Starts keeping audio; `since` (the physical key-down) drops anything captured before it."""
+        if self.untimed:
+            # The frame clock only bounds capture times from above: with every buffer delivered late, one that
+            # filled before the press would pass for one after it. A fresh stream can't hold pre-press audio.
+            self.close()
+            self.open()
         with self._lock:
             self._chunks = []
             self._since = since
@@ -293,6 +313,7 @@ class Recorder:
         return np.concatenate(kept) if kept else np.zeros(0, dtype=np.float32)
 
     def close(self) -> None:
+        self._generation += 1
         if self.stream is not None:
             self.stream.stop()
             self.stream.close()

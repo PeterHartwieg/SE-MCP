@@ -59,8 +59,23 @@ def test_voice_options_parse():
 
 # ------------------------------------------------------------------------------------------- devices
 
+class FakeInputStream:
+    def __init__(self, sd, callback, **kwargs):
+        self.callback, self.active = callback, False
+        sd.streams.append(self)
+
+    def start(self):
+        self.active = True
+
+    def stop(self):
+        self.active = False
+
+    def close(self):
+        pass
+
+
 class FakeSD:
-    """Enough of sounddevice for device listing, lookup and playback."""
+    """Enough of sounddevice for device listing, lookup, playback and input streams."""
 
     def __init__(self):
         self.devices = [
@@ -73,6 +88,10 @@ class FakeSD:
         ]
         self.default = SimpleNamespace(device=[0, 1])
         self.played: list[tuple[np.ndarray, int, object]] = []
+        self.streams: list[FakeInputStream] = []
+
+    def InputStream(self, callback=None, **kwargs):  # noqa: N802 (sounddevice's name)
+        return FakeInputStream(self, callback, **kwargs)
 
     def query_devices(self, device=None, kind=None):
         if device is None and kind is None:
@@ -846,25 +865,30 @@ async def test_chat_that_loses_its_link_during_the_hud_update_gets_the_lost_comm
     assert banners(game)[-1] == "COMMS LOST — NO LINK TO [AI-CORE]"
 
 
-async def test_a_late_untimed_buffer_from_before_key_down_stays_out_of_the_transcription():
+async def untimed_call_clip(lag: float) -> np.ndarray:
+    """The transcribed clip of a press at 101.05 on an input-only MME mic (zero timestamps) whose 50 ms buffers
+    all reach the callback `lag` late. Pre-press audio is 0.1, held audio 0.5."""
     now = [100.0]
-    rec = voice.Recorder(sd=FakeSD(), clock=lambda: now[0])
-    rec.rate = 1000
-    zero = SimpleNamespace(currentTime=0.0, inputBufferAdcTime=0.0)  # input-only MME
-    block = np.full((50, 1), 0.5, dtype=np.float32)
+    sd = FakeSD()
+    rec = voice.Recorder(sd=sd, clock=lambda: now[0])
+    sd.devices[0]["default_samplerate"] = 1000.0
+    zero = SimpleNamespace(currentTime=0.0, inputBufferAdcTime=0.0)
 
-    def deliver(at):
+    def deliver(at, value, stream=None):
         now[0] = at
-        rec._callback(block, 50, zero, None)
+        (stream or sd.streams[-1]).callback(np.full((50, 1), value, dtype=np.float32), 50, zero, None)
 
-    for i in range(20):  # the mic has been open a second, each 50 ms buffer delivered as it fills
-        deliver(100.0 + 0.05 * (i + 1))
+    rec.open()
+    for i in range(21):  # the mic has been open a second; buffer i holds 100.00+0.05i .. 100.05+0.05i
+        deliver(100.05 + 0.05 * i + lag, 0.1)
+    first = sd.streams[-1]
 
     class HeldPtt(FakePtt):
         async def wait_release(self):
-            deliver(101.09)  # captured 101.00-101.05, all before key-down, delivered 40 ms late
-            for i in range(10):  # then 500 ms of held audio
-                deliver(101.11 + 0.05 * i)
+            assert len(sd.streams) == 2 and not first.active  # key-down reopened the untimed stream
+            deliver(101.06 + lag, 0.1, first)  # a stray callback from the closed stream is ignored
+            for i in range(10):  # 500 ms of held audio from the fresh stream
+                deliver(101.1 + 0.05 * i + lag, 0.5)
 
     stt = FakeTranscriber()
     async with FakeGame(handlers()) as game:
@@ -873,7 +897,13 @@ async def test_a_late_untimed_buffer_from_before_key_down_stays_out_of_the_trans
         await call.on_press(101.05)
     wav, = stt.clips
     with wave.open(io.BytesIO(wav)) as w:
-        assert w.getnframes() == 500
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16) / 32767
+
+
+@pytest.mark.parametrize("lag", [0.0, 0.04])
+async def test_untimed_buffers_from_before_key_down_stay_out_of_the_transcription(lag):
+    samples = await untimed_call_clip(lag)
+    assert len(samples) == 500 and np.allclose(samples, 0.5, atol=1e-3)
 
 
 async def test_two_queued_taps_are_each_judged_by_their_own_key_up():
