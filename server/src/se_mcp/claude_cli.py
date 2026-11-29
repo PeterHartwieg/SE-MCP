@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 # Where an npm shim's package keeps the CLI, relative to the shim's folder.
 PACKAGE = Path("node_modules") / "@anthropic-ai" / "claude-code"
@@ -142,6 +142,84 @@ async def kill_tree(process: asyncio.subprocess.Process, platform: str | None = 
         process.kill()
     except (ProcessLookupError, OSError):
         pass
+
+
+class ProcessJob:
+    """A Windows Job Object that owns a started claude process and everything it starts (MCP servers and their
+    children), set to kill them all when the job closes. Unlike `taskkill /T`, which needs the root process alive
+    to find its descendants, terminating the job ends every process in it even after claude itself has exited,
+    and closing the runner (even a crash) closes the handle, so nothing outlives it."""
+
+    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    PROCESS_TERMINATE = 0x0001
+    PROCESS_SET_QUOTA = 0x0100
+
+    def __init__(self, kernel32: Any, handle: int):
+        self._kernel32, self.handle = kernel32, handle
+
+    @classmethod
+    def create(cls, platform: str | None = None) -> ProcessJob | None:
+        """A new kill-on-close job, or None off Windows or when the system refuses one (the caller then falls
+        back to kill_tree)."""
+        if not _is_windows(platform):
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+            kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                         wintypes.DWORD)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+            kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+            class Basic(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class Extended(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+            handle = kernel32.CreateJobObjectW(None, None)
+            if not handle:
+                return None
+            info = Extended()
+            info.BasicLimitInformation.LimitFlags = cls.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(handle, cls.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                                                    ctypes.byref(info), ctypes.sizeof(info)):
+                kernel32.CloseHandle(handle)
+                return None
+            return cls(kernel32, handle)
+        except (OSError, AttributeError, ImportError):
+            return None
+
+    def assign(self, pid: int) -> bool:
+        """Puts the process in the job (its later children join it on their own)."""
+        process = self._kernel32.OpenProcess(self.PROCESS_TERMINATE | self.PROCESS_SET_QUOTA, False, pid)
+        if not process:
+            return False
+        try:
+            return bool(self._kernel32.AssignProcessToJobObject(self.handle, process))
+        finally:
+            self._kernel32.CloseHandle(process)
+
+    def close(self) -> None:
+        """Ends every process still in the job, then closes it."""
+        if self.handle:
+            handle, self.handle = self.handle, 0
+            self._kernel32.TerminateJobObject(handle, 1)
+            self._kernel32.CloseHandle(handle)
 
 
 # ---------------------------------------------------------------------------------------------------- checks

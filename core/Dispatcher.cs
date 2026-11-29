@@ -18,6 +18,12 @@ namespace SEMcp.Core
 
         internal FlightLeases Flight { get; } = new FlightLeases();
 
+        // Connections that have closed, and whether the host is stopping. A request is handed to the game thread
+        // after it's read, so one from a client can still be queued when its disconnect is: whatever runs after
+        // the release (ClientClosed) or the host stop is refused, so it can't leave an override nobody releases.
+        private readonly HashSet<long> closedClients = new HashSet<long>();
+        private bool stopping;
+
         public Dispatcher(CoreContext context)
         {
             Context = context;
@@ -56,6 +62,8 @@ namespace SEMcp.Core
         {
             if (!handlers.TryGetValue(method, out var handler))
                 throw new RpcException(ErrorKind.UnknownMethod, $"Unknown method '{method}'");
+            if (client != FlightLeases.HostClient && (stopping || closedClients.Contains(client)))
+                throw new RpcException(ErrorKind.GameError, "The connection closed before this request ran");
 
             long outer = CurrentClient;
             CurrentClient = client;
@@ -79,7 +87,16 @@ namespace SEMcp.Core
 
         // The flight dead-man switch: a bridge client went away, so the thruster and gyro overrides and the
         // autopilots it left on are released. Game thread only.
-        public void ClientClosed(long client) => ReleaseFlight(client, "disconnected");
+        // Game thread queue order makes it final: requests from this client that run later are refused.
+        public void ClientClosed(long client)
+        {
+            closedClients.Add(client);
+            ReleaseFlight(client, "disconnected");
+        }
+
+        // Host stop: from now on no client request runs (the ones still queued are refused when the queue drains).
+        // Game thread only.
+        public void StopAccepting() => stopping = true;
 
         // Host stop (hot reload, unload): every client's flight overrides are released. Game thread only.
         public void ReleaseAllFlight() => ReleaseFlight(null, "the host stopped");

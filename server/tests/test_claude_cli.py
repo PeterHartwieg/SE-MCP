@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from se_mcp import claude_cli
+from se_mcp import runner as runner_mod
 from se_mcp.claude_cli import ClaudeLaunchError, model_matches, resolve_claude
 from se_mcp.runner import PROMPT_FILE, ClaudeBrain, Conversation
 
@@ -334,3 +337,89 @@ async def test_stopping_a_brain_kills_its_whole_tree_on_windows(tmp_path, monkey
     await b.ask("hi")
     await b.reset()
     assert no_taskkill == [["taskkill", "/PID", str(FakeProcess.pid), "/T", "/F"]] and process.killed
+
+
+# ---------------------------------------------------------------------------------------------------- the process job
+
+
+class FakeJob:
+    def __init__(self):
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_stop_ends_the_job_even_when_claude_already_exited(tmp_path, no_taskkill):
+    """A crashed claude leaves its MCP servers running: the job still ends them, on stop and on restart."""
+    b = brain(tmp_path)
+    process = FakeProcess([])
+    process.returncode = 1  # claude itself is gone
+    job = FakeJob()
+    b.process, b.job = process, job
+    await b._stop()
+    assert job.closed and b.job is None
+    assert no_taskkill == [] and not process.killed  # nothing left to kill at the root
+
+
+async def test_a_restart_after_a_crash_ends_the_old_tree(tmp_path, monkeypatch, no_taskkill):
+    monkeypatch.setenv("SE_MCP_RUNNER_DIR", str(tmp_path / "runner"))
+    b = brain(tmp_path)
+    old_job = FakeJob()
+    crashed = FakeProcess([])
+    crashed.returncode = 1
+    b.process, b.job = crashed, old_job
+    b.code_stamp = runner_mod.code_stamp()
+    b.soul_stamp = None
+    monkeypatch.setattr(b, "_soul_changed", lambda: False)
+    monkeypatch.setattr(claude_cli.ProcessJob, "create", classmethod(lambda cls, platform=None: None))
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProcess([init("claude-opus-5-5"), RESULT])
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    await b.ask("hi")
+    assert old_job.closed  # the crashed process's descendants were ended before the new one started
+    await b.close()
+
+
+def _alive(pid: int) -> bool:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    handle = kernel32.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT: still running
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Objects")
+async def test_the_job_kills_a_descendant_that_outlived_its_parent():
+    job = claude_cli.ProcessJob.create()
+    assert job is not None
+    parent = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        # The child mustn't hold the parent's stdout open, or the parent never counts as finished.
+        "import subprocess, sys; d = subprocess.DEVNULL; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=d, stdout=d, stderr=d); "
+        "print(p.pid, flush=True)",
+        stdout=asyncio.subprocess.PIPE)
+    child = 0
+    try:
+        assert job.assign(parent.pid)
+        child = int((await asyncio.wait_for(parent.stdout.readline(), 20)).strip())
+        await asyncio.wait_for(parent.wait(), 20)  # the parent exits; its child keeps running
+        assert _alive(child)
+        job.close()
+        for _ in range(100):
+            if not _alive(child):
+                break
+            await asyncio.sleep(0.05)
+        assert not _alive(child)
+    finally:
+        job.close()
+        if child and _alive(child):
+            subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True)

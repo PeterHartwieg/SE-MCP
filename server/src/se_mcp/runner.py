@@ -616,6 +616,8 @@ class ClaudeBrain:
         self.prompt_path = directory / PROMPT_FILE
         # The model the running process reported in its init event (None until it has).
         self.started_model: str | None = None
+        # Windows: the kill-on-close job holding the running process and everything it starts.
+        self.job: claude_cli.ProcessJob | None = None
 
     def _soul_changed(self) -> bool:
         try:
@@ -684,13 +686,24 @@ class ClaudeBrain:
             self.process = await asyncio.create_subprocess_exec(
                 *args, cwd=self.directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=stderr, limit=16 * 1024 * 1024)
+        # Owned from the start, so its MCP servers and their children die with it even if claude exits first.
+        job = claude_cli.ProcessJob.create()
+        if job is not None and not job.assign(self.process.pid):
+            job.close()
+            job = None
+        self.job = job
         self.log(f"(Claude started{', resuming the conversation' if session else ''})")
         return self.process
 
     async def _stop(self) -> None:
-        """Kills the process and everything it started (claude_cli.kill_tree), and removes the prompt file."""
+        """Kills the process and everything it started, and removes the prompt file. On Windows the job ends the
+        whole tree, even when claude itself already exited (a crash) and left descendants running; without a job,
+        claude_cli.kill_tree."""
         process, self.process = self.process, None
+        job, self.job = self.job, None
         try:
+            if job is not None:
+                job.close()
             if process and process.returncode is None:
                 await claude_cli.kill_tree(process)
                 try:

@@ -43,21 +43,73 @@ namespace SEMcp.Core.Services
                 throw new RpcException(ErrorKind.FeatureDisabled, "Firing weapons is turned off (allowWeapons in config.json)");
         }
 
-        // Thruster and gyro overrides and autopilot obey allowAutopilot however they're written: a generic action or
-        // property that leaves a flight block overriding (Override, Pitch, IncreaseOverride, AutoPilot_On...) is
-        // undone and refused when flying is off. Otherwise the override is leased to the calling connection, like
-        // flight.set's (released if it disconnects).
-        private void FlightWritten(IMyTerminalBlock block, bool wasOverriding)
+        // Thruster and gyro overrides and autopilot obey allowAutopilot however they're written. A generic action or
+        // property that sets or changes one (Override, Pitch/Yaw/Roll, IncreaseOverride, AutoPilot_On...) is refused
+        // before it's applied when flying is off; turning one off (0, false, ..._Off) is always allowed. A write that
+        // still leaves a flight block newly overriding under another name is undone and refused too. Flight writes
+        // lease the override to the calling connection, like flight.set's (released if it disconnects); other
+        // writes to the block (its name, colour...) leave the lease where it is.
+        private static bool IsFlightControl(IMyTerminalBlock block, string id)
+        {
+            if (!FlightLeases.IsFlightBlock(block))
+                return false;
+            if (id.IndexOf("Override", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+            if (block is IMyGyro)
+                foreach (string axis in new[] { "Pitch", "Yaw", "Roll" })
+                    if (id.IndexOf(axis, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+            return block is IMyRemoteControl && id.IndexOf("AutoPilot", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // Whether a flight write only stops: a property set to false or 0, an ..._Off action, or a toggle on a block
+        // that's overriding now (it turns the override off).
+        private static bool IsStop(IMyTerminalBlock block, string id, ITerminalProperty property, JsonNode value)
+        {
+            if (property == null)
+                return id.EndsWith("_Off", StringComparison.OrdinalIgnoreCase)
+                    || (FlightLeases.Overriding(block) && !id.EndsWith("_On", StringComparison.OrdinalIgnoreCase)
+                        && !id.StartsWith("Increase", StringComparison.OrdinalIgnoreCase)
+                        && !id.StartsWith("Decrease", StringComparison.OrdinalIgnoreCase));
+            try
+            {
+                switch (property.TypeName)
+                {
+                    case "Boolean": return !ToBool(value);
+                    case "Single": return ToDouble(value) == 0;
+                    default: return false;
+                }
+            }
+            catch (Exception)
+            {
+                return false; // a value Write would refuse anyway
+            }
+        }
+
+        // Before anything is applied (a group stays all-or-nothing on this).
+        private void RequireFlightAllowed(IEnumerable<IMyTerminalBlock> targets, string id, JsonNode value, bool isProperty)
+        {
+            if (dispatcher.Context.AllowAutopilot)
+                return;
+            foreach (var block in targets)
+                if (IsFlightControl(block, id) && !IsStop(block, id, isProperty ? block.GetProperty(id) : null, value))
+                    throw new RpcException(ErrorKind.FeatureDisabled,
+                        $"Flying is turned off (allowAutopilot in config.json): '{id}' on '{block.CustomName}' would override thrust, gyros or autopilot");
+        }
+
+        private void FlightWritten(IMyTerminalBlock block, string id, bool wasOverriding)
         {
             if (!FlightLeases.IsFlightBlock(block))
                 return;
-            if (!wasOverriding && FlightLeases.Overriding(block) && !dispatcher.Context.AllowAutopilot)
+            bool started = !wasOverriding && FlightLeases.Overriding(block);
+            if (started && !dispatcher.Context.AllowAutopilot)
             {
                 FlightLeases.Stop(block);
                 throw new RpcException(ErrorKind.FeatureDisabled,
                     $"Flying is turned off (allowAutopilot in config.json): '{block.CustomName}' would override thrust, gyros or autopilot");
             }
-            dispatcher.Flight.Sync(dispatcher.CurrentClient, block);
+            if (started || IsFlightControl(block, id))
+                dispatcher.Flight.Sync(dispatcher.CurrentClient, block);
         }
 
         // One block (blockId) or every usable block in a group (gridId + group).
@@ -93,6 +145,7 @@ namespace SEMcp.Core.Services
             dispatcher.RequireWritable();
             string actionId = p.String("action", required: true);
             var targets = Targets(p, out var skipped);
+            RequireFlightAllowed(targets, actionId, null, isProperty: false);
 
             var applied = new List<string>();
             foreach (var block in targets)
@@ -113,7 +166,7 @@ namespace SEMcp.Core.Services
                 }
                 bool was = FlightLeases.Overriding(block);
                 action.Apply(block);
-                FlightWritten(block, was);
+                FlightWritten(block, actionId, was);
                 applied.Add(block.CustomName);
                 Log($"action {actionId} on '{block.CustomName}' ({block.EntityId})");
             }
@@ -134,6 +187,7 @@ namespace SEMcp.Core.Services
             string propertyId = p.String("property", required: true);
             var value = p["value"] ?? throw new RpcException(ErrorKind.InvalidParams, "Missing 'value'");
             var targets = Targets(p, out var skipped);
+            RequireFlightAllowed(targets, propertyId, value, isProperty: true);
 
             var changed = new List<object>();
             foreach (var block in targets)
@@ -151,7 +205,7 @@ namespace SEMcp.Core.Services
                 object before = Read(block, property);
                 bool was = FlightLeases.Overriding(block);
                 Write(block, property, value);
-                FlightWritten(block, was);
+                FlightWritten(block, propertyId, was);
                 object after = Read(block, property);
                 changed.Add(new { block = block.CustomName, before, after });
                 Log($"set {propertyId} on '{block.CustomName}' ({block.EntityId}): {before} -> {after}");

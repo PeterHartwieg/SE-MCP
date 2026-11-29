@@ -112,8 +112,9 @@ namespace SEMcp.Host
 
         public void Stop()
         {
-            // Game thread: nothing a client set flying keeps flying once the host is gone (the flight dead-man).
-            dispatcher?.ReleaseAllFlight();
+            // Game thread. No client request runs from here on: the ones still queued are refused when the queue
+            // drains below, and only then is every flight override released (the dead-man), so none can land after.
+            dispatcher?.StopAccepting();
             server?.Stop();
             chat?.Stop();
             chat = null;
@@ -129,6 +130,7 @@ namespace SEMcp.Host
             capture = null;
             AppDomain.CurrentDomain.AssemblyResolve -= ResolveLoaded;
             queue?.Close();
+            dispatcher?.ReleaseAllFlight();
             Log("Host stopped");
         }
 

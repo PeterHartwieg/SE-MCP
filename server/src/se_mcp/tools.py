@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import math
 import os
@@ -100,35 +101,44 @@ class CrewGuardBridge:
     """Wraps a Bridge for a session the runner started (Martin or a worker, see workers.py): before each game
     write, the runner's worker pool is asked whether it touches a grid or block another session holds a write
     lock on, and if so the write is refused with a `locked` error. Reads pass straight through. If the runner
-    can't be asked, the write isn't sent either: the locks are enforced, not advisory."""
+    can't be asked, the write isn't sent either: the locks are enforced, not advisory.
+
+    An approved write holds a reservation until it has gone out (write_done), and a worker taking a write lock
+    waits for the reservations made before it, so the check and the write can't be split by a new lock."""
 
     def __init__(self, bridge: Bridge, url: str, token: str, post: Callable[..., Awaitable[Any]] | None = None):
         self.inner, self.url, self.token = bridge, url.rstrip("/"), token
-        self._post = post or self._http_post
+        self._post = post or self._http_post  # post(op, payload) -> the crew API's JSON reply
         self._client: Any = None  # one client for the server's life: docking writes many times a second
 
-    async def _http_post(self, payload: dict[str, Any]) -> Any:
+    async def _http_post(self, op: str, payload: dict[str, Any]) -> Any:
         import httpx
 
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=10)
-        response = await self._client.post(f"{self.url}/check_write", json=payload,
+        response = await self._client.post(f"{self.url}/{op}", json=payload,
                                            headers={"Authorization": f"Bearer {self.token}"})
         return response.json()
 
     async def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
-        if method not in READ_METHODS:
-            try:
-                body = await self._post({"method": method, "params": params or {}})
-                verdict = body.get("result") if isinstance(body, dict) else None
-                if not isinstance(verdict, dict):
-                    raise ValueError((body or {}).get("error") if isinstance(body, dict) else "bad reply")
-            except Exception as e:
-                raise BridgeError("locked", f"'{method}' not sent: couldn't check the crew's write locks with the "
-                                            f"runner ({e}).") from None
-            if not verdict.get("ok"):
-                raise BridgeError("locked", str(verdict.get("reason") or f"'{method}' refused by a write lock."))
-        return await self.inner.call(method, params, **kwargs)
+        if method in READ_METHODS:
+            return await self.inner.call(method, params, **kwargs)
+        try:
+            body = await self._post("check_write", {"method": method, "params": params or {}})
+            verdict = body.get("result") if isinstance(body, dict) else None
+            if not isinstance(verdict, dict):
+                raise ValueError((body or {}).get("error") if isinstance(body, dict) else "bad reply")
+        except Exception as e:
+            raise BridgeError("locked", f"'{method}' not sent: couldn't check the crew's write locks with the "
+                                        f"runner ({e}).") from None
+        if not verdict.get("ok"):
+            raise BridgeError("locked", str(verdict.get("reason") or f"'{method}' refused by a write lock."))
+        try:
+            return await self.inner.call(method, params, **kwargs)
+        finally:
+            if verdict.get("reservation"):
+                with contextlib.suppress(Exception):  # it expires on its own if the runner can't be told
+                    await self._post("write_done", {"reservation": verdict["reservation"]})
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
@@ -1418,6 +1428,9 @@ def create_server(bridge: Bridge | None = None, readonly: bool | None = None,
         code is the body of the Program class (no namespace/class/usings); read the se://pb-primer resource
         first if unsure. The old script is backed up to a local file first. run_argument, if given, runs the
         script once after a clean compile."""
+        if readonly:  # refused before the local backup is written, not only once pb.set_code reaches the bridge
+            raise BridgeError("read_only", "'pb.set_code' changes the game; this worker is read-only. Report what "
+                                           "should change and let Martin hand it to a write worker.")
         state = await _pb(block, grid)
         saved = pb.backup(state, state.get("code") or "")
         state = await bridge.call("pb.set_code", {"blockId": state["id"], "code": code})
@@ -2120,7 +2133,8 @@ def create_server(bridge: Bridge | None = None, readonly: bool | None = None,
     async def ai_soul() -> str:
         """The in-game AI's soul (SOUL.md): its name, personality, how it talks, and what it has learned about the
         player. Read it before changing it with write_ai_soul."""
-        return f"{companion.read_soul().rstrip()}\n\n(File: {companion.soul_path()})"
+        # A read-only session never creates SOUL.md, not even the default one.
+        return f"{companion.read_soul(create=not readonly).rstrip()}\n\n(File: {companion.soul_path()})"
 
     @tool
     async def write_ai_soul(text: str, append: bool = False) -> str:
