@@ -64,6 +64,10 @@ STREAM_CHUNK_BYTES = 2400
 FRAME_CLOCK_WINDOW = 5.0
 
 
+# A last check before proactive audio (workers.py): True to go ahead.
+Ready = Callable[[], Awaitable[bool]]
+
+
 class VoiceSetupError(Exception):
     """Something the player has to fix before voice works (API key, device, PTT key)."""
 
@@ -955,16 +959,21 @@ class VoiceCall:
         The lost-comms and error banners only fade out (they're never cleared), so they count as idle."""
         return not self.ptt.held and self.banner.state in (None, *CommsBanner.FADING)
 
-    async def announce(self, event: dict[str, Any], text: str, clear: Callable[[], bool] | None = None) -> bool:
+    async def announce(self, event: dict[str, Any], text: str, ready: Ready | None = None,
+                       linked: Ready | None = None) -> bool:
         """A message the AI starts itself (a worker's callback): spoken like a reply, with the chat echo only when
-        --voice-echo-chat is on. `clear` is asked again right before the first audio: if someone keyed the mic
-        while the speech was being prepared, nothing plays or posts and this returns False, to try again later."""
+        --voice-echo-chat is on. `ready` (the core link, then the radio) is awaited after the speech is generated
+        and the device is open, right before the first audio: when it says no, nothing plays or posts and this
+        returns False, to try again later. Once the audio has played this returns True whatever happens to the
+        echo, which is posted only if `linked` still says the link is up (it is never retried, so nothing
+        repeats)."""
         reply = spoken_text(text) or text.strip()
         if not reply:
             return True
-        if not await self.speak(reply, clear):
+        if not await self.speak(reply, ready):
             return False
-        await self._post(event, reply)  # after the audio: the check above must come before any chat echo
+        if self.echo_chat and (linked is None or await linked()):
+            await self._post(event, reply)
         return True
 
     async def deliver(self, event: dict[str, Any], reply: str) -> None:
@@ -995,28 +1004,33 @@ class VoiceCall:
         if self.echo_chat:
             await self._post(event or await self.voice_event(), text)
 
-    async def speak(self, text: str, clear: Callable[[], bool] | None = None) -> bool:
-        """Speaks `text`. With `clear` (proactive messages), it's checked right before the first audio; when it
-        says the channel is taken, nothing plays, the banner is left alone and this returns False."""
+    async def speak(self, text: str, ready: Ready | None = None) -> bool:
+        """Speaks `text`. With `ready` (proactive messages), it's awaited right before the first audio, after the
+        speech and the output device are ready; when it says no, nothing plays, the banner is left alone and
+        this returns False."""
         spoke = True
         try:
             if getattr(self.tts, "stream", None) is not None and getattr(self.player, "open_stream", None) is not None:
-                spoke = await self._speak_streamed(text, clear)
+                spoke = await self._speak_streamed(text, ready)
                 return spoke
             audio = await self.tts.synthesize(text)
             if self.radio_effect:
                 audio = radio_fx(audio, self.tts.rate)
-            if clear is not None and not clear():
+            if ready is not None and not await ready():
                 spoke = False
                 return False
-            await self.banner.show("transmitting")
-            await self.player.play(audio, self.tts.rate)
+            # Straight from the check to the audio: the HUD update runs alongside, as on the streamed path.
+            show = asyncio.ensure_future(self.banner.show("transmitting"))
+            try:
+                await self.player.play(audio, self.tts.rate)
+            finally:
+                await asyncio.gather(show, return_exceptions=True)
             return True
         finally:
             if spoke:  # an aborted announcement mustn't clear the player's COMMS OPEN banner
                 await self.banner.clear()
 
-    async def _speak_streamed(self, text: str, clear: Callable[[], bool] | None = None) -> bool:
+    async def _speak_streamed(self, text: str, ready: Ready | None = None) -> bool:
         """Plays the reply while it's still being generated: each TTS chunk goes through the (stateful) radio FX
         and straight to the output stream, which opens while the request is in flight."""
         rate = self.tts.rate
@@ -1031,9 +1045,11 @@ class VoiceCall:
             async with contextlib.aclosing(self.tts.stream(text)) as chunks:  # ends the HTTP stream on errors
                 async for chunk in chunks:
                     if out is None:
-                        if clear is not None and not clear():  # the radio got busy: play nothing
-                            return False
                         out = await asyncio.shield(opening)
+                        # Checked with the device open and audio in hand, right before it plays: the link may
+                        # have dropped or the mic been keyed while either was on its way. The device closes below.
+                        if ready is not None and not await ready():
+                            return False
                         # The HUD update runs alongside: a slow game mustn't hold back the first audio.
                         banner = asyncio.ensure_future(self.banner.show("transmitting"))
                         if fx is not None:

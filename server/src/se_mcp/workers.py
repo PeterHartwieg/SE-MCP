@@ -150,9 +150,12 @@ class TargetLocks:
     def conflict(self, keys: set[str], mode: str, holder: str | None = None) -> tuple[str, str, str] | None:
         """(key, holder, its mode) of the first lock in the way, or None."""
         for key in sorted(keys):
-            for other, other_mode in self._held.get(key, {}).items():
-                if other != holder and (mode == "write" or other_mode == "write"):
-                    return key, other, other_mode
+            for held in self._held:
+                if not _overlap(key, held):
+                    continue
+                for other, other_mode in self._held[held].items():
+                    if other != holder and (mode == "write" or other_mode == "write"):
+                        return key, other, other_mode
         return None
 
     def acquire(self, holder: str, keys: set[str], mode: str) -> None:
@@ -170,6 +173,16 @@ class TargetLocks:
 
     def held(self, holder: str) -> list[str]:
         return sorted(k for k, holders in self._held.items() if holder in holders)
+
+
+def _overlap(a: str, b: str) -> bool:
+    """Same key, or the same block name where one side couldn't tell which grid ("blockname:*/pb")."""
+    if a == b:
+        return True
+    if not (a.startswith("blockname:") and b.startswith("blockname:")):
+        return False
+    (sa, _, na), (sb, _, nb) = a[10:].partition("/"), b[10:].partition("/")
+    return na == nb and "*" in (sa, sb)
 
 
 def lock_key(kind: str, target: str) -> str:
@@ -279,6 +292,8 @@ class WorkerPool:
         self._server: asyncio.base_events.Server | None = None
         self.port: int | None = None
         self.closed = False
+        # Every job whose task hasn't ended, kept apart from the result history (which is pruned).
+        self._live: dict[str, Worker] = {}
 
     # ------------------------------------------------------------------ the control plane
 
@@ -413,8 +428,10 @@ class WorkerPool:
             found = await self._resolve(resolve.block(self.bridge, block, grids[0] if grids else None))
             if found and found.get("id"):
                 labels[lock_key("block", str(found["id"]))] = block
-            else:
-                labels[lock_key("block", f"{grids[0]}/{block}" if grids else block)] = block
+                scope = str(found.get("gridId") or (grid_ids[0] if grid_ids else "") or found["id"])
+                labels[lock_key("blockname", f"{scope}/{block}")] = block
+            else:  # unknown which block: conservatively, every block of that name on any grid
+                labels[lock_key("blockname", f"*/{block}")] = block
         if self.closed:  # the runner began stopping while the lookups awaited the game
             return "The runner is shutting down; no new jobs."
         keys = set(labels)
@@ -443,6 +460,8 @@ class WorkerPool:
             return f"Couldn't start the worker: {e}"
         self.workers[worker.id] = worker
         worker.task = asyncio.create_task(self._run(worker), name=f"worker {worker.id}")
+        self._live[worker.id] = worker
+        worker.task.add_done_callback(lambda _t, wid=worker.id: self._live.pop(wid, None))
         self.log(f"+ Worker {worker.id} ({worker.name}, {role}, {worker.model}, {access}) started: "
                  f"{_short(worker.goal, 100)}")
         return {"id": worker.id, "name": worker.name, "role": role, "status": "running", "model": worker.model,
@@ -610,7 +629,8 @@ class WorkerPool:
             await asyncio.gather(w.task, return_exceptions=True)
 
     def _prune(self) -> None:
-        done = [w for w in self.workers.values() if not w.active]
+        # Only jobs whose cleanup is over: one still stopping its ship must stay visible to shutdown().
+        done = [w for w in self.workers.values() if not w.active and w.finished is not None]
         for w in sorted(done, key=lambda w: w.finished or 0)[:max(0, len(done) - RECENT)]:
             del self.workers[w.id]
 
@@ -652,7 +672,7 @@ class WorkerPool:
         """Runner exit: kill every worker's Claude process, stop pilots' ships, drop what's still to announce."""
         self.closed = True
         # Every job still alive, including ones already cancelling or cleaning up after a failure.
-        alive = [w for w in self.workers.values() if w.task is not None and not w.task.done()]
+        alive = [w for w in list(self._live.values()) if w.task is not None and not w.task.done()]
         await asyncio.gather(*(self._stop_worker(w) for w in alive), return_exceptions=True)
         self.callbacks.clear()
         if self._server is not None:
@@ -802,17 +822,21 @@ class Announcer:
                         return
                     reply = answer
                     self.runner.log(f"< {reply}")
-                # Checked again right before anything goes out: Martin's turn and the TTS take time.
-                if not await self._link_ok():
-                    self.runner.log("(worker news waits for the link)")
-                    continue
                 if self.call is None:
+                    # Checked again right before it goes out: Martin's turn took time.
+                    if not await self._link_ok():
+                        self.runner.log("(worker news waits for the link)")
+                        continue
                     await self.runner.reply(event, reply)
                     return
-                # The radio is rechecked once more right before the first audio (and before any chat echo).
-                if await self.call.announce(event, spoken_text(reply) or reply, clear=self.call.channel_idle):
+                call = self.call
+
+                async def ready() -> bool:  # the link, then the radio: the last thing before the first audio
+                    return await self._link_ok() and call.channel_idle()
+
+                if await call.announce(event, spoken_text(reply) or reply, ready=ready, linked=self._link_ok):
                     return
-                self.runner.log("(worker news waits: someone's on the radio)")
+                self.runner.log("(worker news waits for the link and a free radio)")
 
     async def run(self) -> None:
         while True:
