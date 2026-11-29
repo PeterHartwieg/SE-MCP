@@ -1,0 +1,746 @@
+"""Voice calls for se-mcp-runner (`--voice`): push-to-talk into the same Claude conversation as `/ai` chat.
+
+Hold the PTT key -> the mic is captured -> OpenAI transcribes it -> the transcript is one more turn in the runner's
+persistent session (all the game tools) -> the reply is spoken with OpenAI (or ElevenLabs) TTS through a radio
+band-pass and squelch click, on the output device of your choice. A HUD banner says what's happening.
+
+Audio devices (sounddevice), the key hook (pynput) and the API clients are imported when a call is built, so the
+pure parts here (effects, banners, routing) need none of them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import io
+import os
+import threading
+import time
+import wave
+from collections import deque
+from typing import Any, Awaitable, Callable, Protocol
+
+import numpy as np
+
+from . import ai_core
+from .bridge import BridgeError
+from .runner import SILENT, CommsBanner, Runner, context_line, spoken_text
+
+TTS_RATE = 24000  # both providers' raw PCM output: 16-bit mono at 24 kHz
+DEFAULT_STT_MODEL = "gpt-4o-mini-transcribe"
+TTS_DEFAULTS = {
+    # provider: (model, voice)
+    "openai": ("gpt-4o-mini-tts", "fable"),
+    "elevenlabs": ("eleven_multilingual_v2", "JBFqnCBsd6RMkjVDRZzb"),  # "George", a premade British voice
+}
+ELEVENLABS_URL = "https://api.elevenlabs.io"
+
+# How the reply is acted (gpt-4o-mini-tts `instructions`).
+VOICE_INSTRUCTIONS = (
+    "Voice: a calm, dryly witty British shipboard AI, speaking over a Mars habitat radio link. "
+    "Tone: measured, crisp and understated; unflappable, with a faint wry edge, never theatrical. "
+    "Pacing: steady and unhurried, clean consonants, brief pauses between clauses, like a concise status report. "
+    "Emotion: quiet confidence; concern shows only as precision, never as alarm."
+)
+# Helps transcription with the game's vocabulary.
+STT_PROMPT = ("A Space Engineers player talking to their habitat AI over radio: grids, thrusters, hydrogen, oxygen, "
+              "refinery, assembler, antenna, connector, rover, drill, ice, uranium, [AI-CORE].")
+# Clips shorter than this are a stray tap of the key, not speech.
+MIN_CLIP_SECONDS = 0.35
+# How far back the mic's frame clock looks for a promptly delivered block (inputs without timestamps).
+FRAME_CLOCK_WINDOW = 5.0
+
+
+class VoiceSetupError(Exception):
+    """Something the player has to fix before voice works (API key, device, PTT key)."""
+
+
+# ---------------------------------------------------------------------------------------------------- audio maths
+
+def pcm16_to_float(data: bytes) -> np.ndarray:
+    return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def float_to_pcm16(samples: np.ndarray) -> bytes:
+    return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
+
+def wav_bytes(samples: np.ndarray, rate: int) -> bytes:
+    """A mono 16-bit WAV file, for the transcription upload."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(rate))
+        w.writeframes(float_to_pcm16(samples))
+    return buffer.getvalue()
+
+
+def resample(samples: np.ndarray, source: int, target: int) -> np.ndarray:
+    if source == target or len(samples) == 0:
+        return samples.astype(np.float32)
+    count = max(1, int(round(len(samples) * target / source)))
+    positions = np.linspace(0, len(samples) - 1, count)
+    return np.interp(positions, np.arange(len(samples)), samples).astype(np.float32)
+
+
+def band_pass(samples: np.ndarray, rate: int, low: float = 300.0, high: float = 3400.0, edge: float = 120.0) -> np.ndarray:
+    """Keeps `low`..`high` Hz with soft (raised-cosine) edges `edge` Hz wide. FFT-based: cheap for a few seconds."""
+    if len(samples) == 0:
+        return samples.astype(np.float32)
+    spectrum = np.fft.rfft(samples)
+    freqs = np.fft.rfftfreq(len(samples), 1.0 / rate)
+    gain = np.zeros_like(freqs)
+    gain[(freqs >= low) & (freqs <= high)] = 1.0
+    rise = (freqs > low - edge) & (freqs < low)
+    gain[rise] = 0.5 - 0.5 * np.cos(np.pi * (freqs[rise] - (low - edge)) / edge)
+    fall = (freqs > high) & (freqs < high + edge)
+    gain[fall] = 0.5 + 0.5 * np.cos(np.pi * (freqs[fall] - high) / edge)
+    return np.fft.irfft(spectrum * gain, n=len(samples)).astype(np.float32)
+
+
+def squelch_click(rate: int, seconds: float = 0.03, level: float = 0.18, seed: int | None = None) -> np.ndarray:
+    """A short, quiet burst of band-limited noise with a fast decay: the 'kchk' of a radio keying."""
+    rng = np.random.default_rng(seed)
+    n = max(1, int(rate * seconds))
+    burst = rng.uniform(-1, 1, n).astype(np.float32) * np.exp(-np.linspace(0, 6, n)).astype(np.float32)
+    burst = band_pass(burst, rate, 800, 3400, 200)
+    peak = float(np.max(np.abs(burst))) or 1.0
+    return burst / peak * level
+
+
+def radio_fx(samples: np.ndarray, rate: int, seed: int | None = None) -> np.ndarray:
+    """Radio voice: 300-3400 Hz band-pass, a touch of drive and hiss, and a squelch click at each end."""
+    voice = band_pass(samples, rate)
+    voice = np.tanh(voice * 1.8) / np.tanh(1.8)
+    rng = np.random.default_rng(seed)
+    hiss = band_pass(rng.normal(0, 1, len(voice)).astype(np.float32), rate) * 0.004
+    voice = voice + hiss
+    peak = float(np.max(np.abs(voice))) or 1.0
+    voice = voice / peak * 0.8
+    gap = np.zeros(int(rate * 0.04), dtype=np.float32)
+    return np.concatenate([squelch_click(rate, seed=seed), gap, voice.astype(np.float32), gap,
+                           squelch_click(rate, 0.05, 0.22, seed=None if seed is None else seed + 1)])
+
+
+def dead_channel_static(rate: int, seconds: float = 1.8, seed: int | None = None) -> np.ndarray:
+    """An open channel with nobody on it: band-limited hiss with crackle, swelling in and dying out."""
+    rng = np.random.default_rng(seed)
+    n = int(rate * seconds)
+    noise = band_pass(rng.normal(0, 1, n).astype(np.float32), rate, 300, 3400)
+    noise /= float(np.max(np.abs(noise))) or 1.0
+    # Slow flutter, plus sparse crackles.
+    t = np.arange(n) / rate
+    flutter = 0.55 + 0.25 * np.sin(2 * np.pi * 3.1 * t) + 0.2 * np.sin(2 * np.pi * 7.3 * t + 1.0)
+    crackle = (rng.random(n) < 0.0015).astype(np.float32) * rng.uniform(0.5, 1.0, n).astype(np.float32)
+    signal = noise * flutter * 0.3 + band_pass(crackle, rate, 500, 3400) * 0.6
+    fade = min(n // 4, int(rate * 0.15))
+    if fade:
+        envelope = np.ones(n, dtype=np.float32)
+        envelope[:fade] = np.linspace(0, 1, fade)
+        envelope[-fade:] = np.linspace(1, 0, fade)
+        signal *= envelope
+    signal = np.clip(signal, -0.9, 0.9)
+    return np.concatenate([squelch_click(rate, seed=seed), signal.astype(np.float32)])
+
+
+# ---------------------------------------------------------------------------------------------------- devices
+
+def _sounddevice() -> Any:
+    try:
+        import sounddevice
+    except (ImportError, OSError) as e:  # OSError: PortAudio missing
+        raise VoiceSetupError(f"Audio isn't available: {e}") from e
+    return sounddevice
+
+
+def list_audio_devices(sd: Any = None) -> str:
+    """Input and output devices with the numbers --mic-device / --output-device accept."""
+    sd = sd or _sounddevice()
+    devices = list(sd.query_devices())
+    apis = [api["name"] for api in sd.query_hostapis()]
+    default_in, default_out = (list(sd.default.device) + [None, None])[:2]
+
+    def rows(kind: str, default: Any) -> list[str]:
+        lines = []
+        for i, d in enumerate(devices):
+            channels = d[f"max_{kind}_channels"]
+            if channels <= 0:
+                continue
+            mark = "*" if i == default else " "
+            api = apis[d["hostapi"]] if 0 <= d["hostapi"] < len(apis) else "?"
+            lines.append(f" {mark}{i:>3}  {d['name']}  [{api}, {channels} ch, {d['default_samplerate']:g} Hz]")
+        return lines or ["   (none)"]
+
+    return "\n".join([
+        "Input devices (--mic-device):", *rows("input", default_in), "",
+        "Output devices (--output-device):", *rows("output", default_out), "",
+        "* = system default. Pass the number, or part of the name (e.g. --output-device \"Sonar - Aux\").",
+        "Shared-mode APIs (MME, DirectSound, WASAPI) resample for you; prefer them over WDM-KS.",
+    ])
+
+
+def resolve_device(spec: str | int | None, kind: str, sd: Any) -> int | None:
+    """A device index from a number or a case-insensitive part of '<name>, <host API>'; None = system default."""
+    if spec is None or spec == "":
+        return None
+    devices = list(sd.query_devices())
+    if isinstance(spec, int) or str(spec).strip().isdigit():
+        index = int(spec)
+        if not 0 <= index < len(devices) or devices[index][f"max_{kind}_channels"] <= 0:
+            raise VoiceSetupError(f"No {kind} device number {index}; see --list-audio-devices.")
+        return index
+    apis = [api["name"] for api in sd.query_hostapis()]
+    wanted = str(spec).strip().lower()
+    for i, d in enumerate(devices):
+        label = f"{d['name']}, {apis[d['hostapi']] if 0 <= d['hostapi'] < len(apis) else ''}".lower()
+        if d[f"max_{kind}_channels"] > 0 and wanted in label:
+            return i
+    raise VoiceSetupError(f"No {kind} device matching '{spec}'; see --list-audio-devices.")
+
+
+class Recorder:
+    """The microphone, kept open so the first syllable isn't lost; keeps audio only between start() and stop().
+    Each block is stamped with when it was captured (time.monotonic, the PTT hook's clock), so the clip is cut to
+    the physical press-to-release window: start(since=key-down) drops what a block straddling the press heard
+    before it, and stop(until=key-up) what the mic heard after the key went up but before asyncio stopped it.
+    Inputs without timestamps can't show how late a buffer arrives, so prepare() reopens their stream instead (as
+    it does one that hasn't shown timestamps yet): a stream opened after the press holds nothing from before it."""
+
+    def __init__(self, device: int | None = None, sd: Any = None, clock: Callable[[], float] = time.monotonic):
+        self.device, self.sd, self.clock = device, sd, clock
+        self.rate = 16000
+        self.stream: Any = None
+        self.recording = False
+        self._lock = threading.Lock()
+        self._chunks: list[tuple[float, np.ndarray]] = []  # (capture time of the first sample, samples)
+        self._since: float | None = None
+        self._frames = 0  # samples delivered since the stream opened, for inputs without timestamps
+        self._anchors: deque[tuple[int, float]] = deque()  # (frames so far, latest possible stream start)
+        self.untimed = False  # the input gave no capture timestamps
+        self.timed = False  # the input gave capture timestamps
+        self._generation = 0  # callbacks from a stream closed since are ignored
+        self._reopen = False  # a key-down reopen hasn't got a fresh stream running yet: retry at the next press
+
+
+    def open(self) -> None:
+        sd = self.sd or _sounddevice()
+        info = sd.query_devices(self.device, "input")
+        self.rate = int(info["default_samplerate"])
+        self._generation += 1
+        generation = self._generation
+        self._frames = 0
+        self._anchors.clear()
+
+        def callback(indata: np.ndarray, frames: int, stream_time: Any, status: Any) -> None:
+            if generation == self._generation:
+                self._callback(indata, frames, stream_time, status)
+
+        try:
+            self.stream = sd.InputStream(device=self.device, samplerate=self.rate, channels=1, dtype="float32",
+                                         callback=callback)
+        except Exception:  # some drivers want their own channel count; mix down instead
+            self.stream = sd.InputStream(device=self.device, samplerate=self.rate,
+                                         channels=int(info["max_input_channels"]), dtype="float32",
+                                         callback=callback)
+        self.stream.start()
+
+    def _callback(self, indata: np.ndarray, frames: int, stream_time: Any, status: Any) -> None:
+        # PortAudio says how long ago the block was captured (input latency); map that onto our clock. Some host
+        # APIs (input-only MME) give zero for both times: then count frames instead (see _frame_clock).
+        delivered = self.clock()
+        try:
+            now, adc = float(stream_time.currentTime), float(stream_time.inputBufferAdcTime)
+            if adc > 0 and now >= adc:
+                self.timed = True
+                self.feed(indata, at=delivered - (now - adc))
+                return
+        except (AttributeError, TypeError, ValueError):
+            pass
+        self.untimed = True
+        if getattr(status, "input_overflow", False):
+            self._anchors.clear()  # frames were lost: the count no longer matches the clock
+        self.feed(indata, at=self._frame_clock(len(indata), delivered))
+
+    def _frame_clock(self, frames: int, delivered: float) -> float:
+        """When a block without timestamps began, from the mic's own sample count: the n-th sample since the
+        stream started was captured at start + n/rate. A block ends no later than its delivery, so each
+        callback bounds `start` from above; the lowest bound of the last few seconds (the callbacks that came
+        promptly) holds however late this one is, and the short window follows clock drift."""
+        start = self._frames / self.rate
+        self._frames += frames
+        anchor = delivered - self._frames / self.rate
+        anchors = self._anchors
+        while anchors and anchors[-1][1] >= anchor:
+            anchors.pop()
+        anchors.append((self._frames, anchor))
+        while anchors[0][0] < self._frames - FRAME_CLOCK_WINDOW * self.rate:
+            anchors.popleft()
+        return anchors[0][1] + start
+
+    def feed(self, indata: np.ndarray, at: float | None = None) -> None:
+        """A block from the mic; `at` is when its first sample was captured (default: the block just ended)."""
+        mono = (indata.mean(axis=1) if indata.ndim > 1 else indata).astype(np.float32).copy()
+        if at is None:
+            at = self.clock() - len(mono) / self.rate
+        with self._lock:
+            if self.recording:
+                self._chunks.append((at, mono))
+
+    def prepare(self) -> None:
+        """Run at key-down, before start(). The frame clock only bounds capture times from above: with every
+        buffer delivered late, one that filled before the press would pass for one after it. So an untimed
+        stream, or one that hasn't delivered a timestamped buffer yet, is reopened: a fresh stream can't hold
+        pre-press audio. Blocks for the stream stop/start, so the call loop runs it in a worker thread. A reopen
+        that fails stays pending, so the next press tries the device again."""
+        if self._reopen or self.untimed or (self.stream is not None and not self.timed):
+            self._reopen = True
+            self.close()
+            self.open()
+            self._reopen = False
+
+    def start(self, since: float | None = None, prepare: bool = True) -> None:
+        """Starts keeping audio; `since` (the physical key-down) drops anything captured before it.
+        `prepare=False` when prepare() has already run for this press."""
+        if prepare:
+            self.prepare()
+        with self._lock:
+            self._chunks = []
+            self._since = since
+            self.recording = True
+
+    def stop(self, until: float | None = None) -> np.ndarray:
+        """The recording, without anything captured at or after `until` (the physical key-up)."""
+        with self._lock:
+            self.recording = False
+            chunks, self._chunks = self._chunks, []
+            since = self._since
+        kept = []
+        for at, mono in chunks:
+            if until is not None:
+                mono = mono[:max(0, min(len(mono), int(round((until - at) * self.rate))))]
+            if since is not None and at < since:
+                mono = mono[min(len(mono), int(round((since - at) * self.rate))):]
+            if len(mono):
+                kept.append(mono)
+        return np.concatenate(kept) if kept else np.zeros(0, dtype=np.float32)
+
+    def close(self) -> None:
+        self._generation += 1
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+
+
+class Player:
+    """Plays audio on one output device, resampled and spread to the channels it wants."""
+
+    def __init__(self, device: int | None = None, sd: Any = None):
+        self.device, self.sd = device, sd
+
+    def play_blocking(self, samples: np.ndarray, rate: int) -> None:
+        sd = self.sd or _sounddevice()
+        info = sd.query_devices(self.device, "output")
+        out_rate = int(info["default_samplerate"])
+        data = resample(samples, rate, out_rate)
+        channels = max(1, min(2, int(info["max_output_channels"])))
+        frames = np.repeat(data[:, None], channels, axis=1)
+        sd.play(frames, out_rate, device=self.device, blocking=True)
+
+    async def play(self, samples: np.ndarray, rate: int) -> None:
+        await asyncio.to_thread(self.play_blocking, samples, rate)
+
+
+def static_player(output_device: str | int | None = None, sd: Any = None) -> Callable[[], Awaitable[None]]:
+    """Dead-channel static on the --output-device, for --require-ai-core without --voice (no mic, PTT or API)."""
+    sd = sd or _sounddevice()
+    player = Player(resolve_device(output_device, "output", sd), sd)
+
+    async def play() -> None:
+        await player.play(dead_channel_static(TTS_RATE), TTS_RATE)
+
+    return play
+
+
+# ---------------------------------------------------------------------------------------------------- push-to-talk
+
+MOUSE_BUTTONS = {"mouse3": "middle", "middle": "middle", "mouse4": "x1", "x1": "x1", "mouse5": "x2", "x2": "x2"}
+
+
+def parse_ptt(spec: str) -> tuple[str, str]:
+    """('key', 'v' | 'f13' | 'ctrl_r') or ('mouse', 'x1')."""
+    name = (spec or "").strip().lower()
+    if not name:
+        raise VoiceSetupError("--ptt needs a key")
+    if name in MOUSE_BUTTONS:
+        return "mouse", MOUSE_BUTTONS[name]
+    return "key", name
+
+
+class PushToTalk:
+    """A global key (or mouse button) hook: works while the game has focus. Press and release reach asyncio as
+    an ordered stream, each stamped (time.monotonic) when the hook saw it; the OS key repeat is ignored."""
+
+    def __init__(self, spec: str = "v", clock: Callable[[], float] = time.monotonic):
+        self.spec = spec
+        self.kind, self.target = parse_ptt(spec)
+        self.held = False
+        self.clock = clock
+        # When the hook saw the key go up lately, kept on its thread: readable before asyncio gets the releases.
+        self._releases: deque[float] = deque(maxlen=32)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._queue: asyncio.Queue[tuple[bool, float]] = asyncio.Queue()
+        self._listener: Any = None
+
+    def validate(self) -> None:
+        if self.kind == "mouse" or len(self.target) == 1:
+            return
+        try:
+            from pynput import keyboard
+        except ImportError as e:
+            raise VoiceSetupError(f"Push-to-talk needs pynput: {e}") from e
+        if not hasattr(keyboard.Key, self.target):
+            raise VoiceSetupError(f"Unknown --ptt key '{self.spec}'. Use a letter, f1..f20, ctrl_r, alt_r, "
+                                  "caps_lock, ... or mouse4/mouse5.")
+
+    def matches(self, key: Any) -> bool:
+        """Whether a pynput key is the PTT key (case-, shift- and ctrl-proof for letters and digits)."""
+        if self.kind != "key" or key is None:
+            return False
+        if len(self.target) == 1:
+            char = getattr(key, "char", None)
+            if isinstance(char, str) and char.lower() == self.target:
+                return True
+            vk = getattr(key, "vk", None)
+            return vk is not None and self.target.isalnum() and vk == ord(self.target.upper())
+        return getattr(key, "name", None) == self.target
+
+    def set_held(self, down: bool) -> None:
+        """Called from the hook's thread."""
+        if down == self.held:
+            return  # key repeat
+        self.held = down
+        at = self.clock()
+        if not down:
+            self._releases.append(at)
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, (down, at))
+
+    def release_after(self, pressed: float) -> float | None:
+        """The hook's first key-up at or after `pressed` (a later tap's key-up mustn't stand in for it)."""
+        return next((at for at in list(self._releases) if at >= pressed), None)
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self.validate()
+        if self.kind == "mouse":
+            from pynput import mouse
+
+            def on_click(x: int, y: int, button: Any, pressed: bool) -> None:
+                if getattr(button, "name", None) == self.target:
+                    self.set_held(pressed)
+
+            self._listener = mouse.Listener(on_click=on_click)
+        else:
+            from pynput import keyboard
+            self._listener = keyboard.Listener(
+                on_press=lambda key, *_: self.set_held(True) if self.matches(key) else None,
+                on_release=lambda key, *_: self.set_held(False) if self.matches(key) else None)
+        self._listener.start()
+
+    def stop(self) -> None:
+        if self._listener is not None:
+            self._listener.stop()
+            self._listener = None
+
+    async def wait_press(self) -> float:
+        """When the next fresh press happened; presses and releases from while the AI was busy are dropped."""
+        while not self._queue.empty():
+            self._queue.get_nowait()
+        while True:
+            down, at = await self._queue.get()
+            if down:
+                return at
+
+    async def wait_release(self) -> float:
+        """When the key physically went up (not when asyncio got round to it)."""
+        while True:
+            down, at = await self._queue.get()
+            if not down:
+                return at
+
+
+# ---------------------------------------------------------------------------------------------------- speech services
+
+class Transcriber(Protocol):
+    async def transcribe(self, wav: bytes) -> str: ...
+
+
+class Speaker(Protocol):
+    rate: int
+
+    async def synthesize(self, text: str) -> np.ndarray: ...
+
+
+class OpenAITranscriber:
+    def __init__(self, client: Any, model: str = DEFAULT_STT_MODEL, prompt: str | None = STT_PROMPT):
+        self.client, self.model, self.prompt = client, model, prompt
+
+    async def transcribe(self, wav: bytes) -> str:
+        params: dict[str, Any] = {"model": self.model, "file": ("ptt.wav", wav, "audio/wav")}
+        if self.prompt:
+            params["prompt"] = self.prompt
+        result = await self.client.audio.transcriptions.create(**params)
+        text = result if isinstance(result, str) else getattr(result, "text", "")
+        return str(text or "").strip()
+
+
+class OpenAISpeaker:
+    rate = TTS_RATE
+
+    def __init__(self, client: Any, model: str = TTS_DEFAULTS["openai"][0], voice: str = TTS_DEFAULTS["openai"][1],
+                 instructions: str = VOICE_INSTRUCTIONS):
+        self.client, self.model, self.voice, self.instructions = client, model, voice, instructions
+
+    async def synthesize(self, text: str) -> np.ndarray:
+        params: dict[str, Any] = {"model": self.model, "voice": self.voice, "input": text, "response_format": "pcm"}
+        if self.instructions and not self.model.startswith("tts-1"):  # the older tts-1 models take no acting notes
+            params["instructions"] = self.instructions
+        response = await self.client.audio.speech.create(**params)
+        data = response.content if hasattr(response, "content") else await response.aread()
+        return pcm16_to_float(data)
+
+
+class ElevenLabsSpeaker:
+    rate = TTS_RATE
+
+    def __init__(self, api_key: str, model: str = TTS_DEFAULTS["elevenlabs"][0],
+                 voice: str = TTS_DEFAULTS["elevenlabs"][1], http: Any = None, base_url: str = ELEVENLABS_URL):
+        import httpx
+        self.api_key, self.model, self.voice, self.base_url = api_key, model, voice, base_url
+        self.http = http or httpx.AsyncClient(timeout=60)
+
+    async def synthesize(self, text: str) -> np.ndarray:
+        response = await self.http.post(
+            f"{self.base_url}/v1/text-to-speech/{self.voice}", params={"output_format": f"pcm_{self.rate}"},
+            headers={"xi-api-key": self.api_key, "accept": "audio/pcm"},
+            json={"text": text, "model_id": self.model,
+                  # Steady and level, a little character: the same calm shipboard AI.
+                  "voice_settings": {"stability": 0.6, "similarity_boost": 0.8, "style": 0.15}})
+        response.raise_for_status()
+        return pcm16_to_float(response.content)
+
+
+# ---------------------------------------------------------------------------------------------------- the call
+
+async def _finish_in_thread(fn: Callable[[], Any]) -> Any:
+    """fn() in a worker thread. If we're cancelled meanwhile, waits for the worker before re-raising, so the
+    caller's cleanup (closing the recorder at shutdown) doesn't race a stream the worker is still opening."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        if not work.cancelled():
+            work.exception()  # retrieved: the cancellation is what propagates
+        raise
+
+
+class VoiceCall:
+    """PTT -> record -> (link check) -> transcribe -> one turn of the runner's conversation -> speak the reply."""
+
+    def __init__(self, runner: Runner, ptt: PushToTalk, recorder: Recorder, player: Player,
+                 stt: Transcriber, tts: Speaker, banner: CommsBanner | None = None, radio_effect: bool = True,
+                 log: Callable[[str], None] = print, min_seconds: float = MIN_CLIP_SECONDS):
+        self.runner, self.ptt, self.recorder, self.player = runner, ptt, recorder, player
+        self.stt, self.tts = stt, tts
+        self.banner = banner or CommsBanner(runner.bridge)
+        self.radio_effect, self.log, self.min_seconds = radio_effect, log, min_seconds
+
+    def describe(self) -> str:
+        stt = getattr(self.stt, "model", "?")
+        tts = f"{getattr(self.tts, 'model', '?')}/{getattr(self.tts, 'voice', '?')}"
+        fx = "radio FX" if self.radio_effect else "no radio FX"
+        return f"speech-to-text {stt}, voice {tts}, {fx}"
+
+    async def play_static(self) -> None:
+        await self.player.play(dead_channel_static(TTS_RATE), TTS_RATE)
+
+    async def run(self) -> None:
+        try:
+            self.ptt.start(asyncio.get_running_loop())
+            self.recorder.open()
+            while True:
+                pressed = await self.ptt.wait_press()
+                try:
+                    await self.on_press(pressed)
+                except BridgeError as e:
+                    self.log(f"! Voice: couldn't reach the game: {e}")
+                except Exception as e:  # a bad clip or a TTS hiccup must not end the call loop
+                    self.log(f"! Voice: {e}")
+                    await self.banner.clear()
+                    await self._post(await self.voice_event(), "[Voice error: check the terminal]")
+        finally:
+            self.ptt.stop()
+            self.recorder.close()
+            await self.banner.clear()
+
+    async def _record_until_release(self) -> tuple[np.ndarray, float]:
+        """Stops the recording at key-up, whatever else (link check, HUD) is still running. The clip ends at the
+        physical key-up time from the hook, so audio from before asyncio handled the release is trimmed off."""
+        released: float | None = None
+        try:
+            released = await self.ptt.wait_release()
+        finally:
+            samples = self.recorder.stop(until=released)
+        return samples, (time.monotonic() if released is None else released)
+
+    async def on_press(self, pressed: float | None = None) -> None:
+        """`pressed`: when the key physically went down (time.monotonic), from the PTT hook."""
+        if pressed is None:
+            pressed = time.monotonic()
+        # Reopening an untimed stream waits on the driver (~0.1-0.3 s on MME): keep it off the event loop.
+        await _finish_in_thread(self.recorder.prepare)
+        self.recorder.start(since=pressed, prepare=False)
+        release = asyncio.ensure_future(self._record_until_release())
+        try:
+            gate = self.runner.gate
+            if gate is not None:
+                link = await gate.check()
+                if not link.ok:
+                    self.recorder.stop()
+                    # A tap of the key (or typing it elsewhere) isn't a call: no static for that. Judged by how
+                    # long the key was held, however long the link check took.
+                    remaining = self.min_seconds - (time.monotonic() - pressed)
+                    released = self._released_at(release, pressed)
+                    if released is None and remaining > 0:
+                        await asyncio.wait({release}, timeout=remaining)
+                        released = self._released_at(release, pressed)
+                    if released is not None and released - pressed < self.min_seconds:
+                        return
+                    self.log(f"! Comms lost: {link.reason}")
+                    await gate.lost(until=release)
+                    return
+            await self.banner.show("open")
+            samples, _ = await release
+        finally:
+            if not release.done():
+                release.cancel()
+                await asyncio.gather(release, return_exceptions=True)
+        if len(samples) < self.recorder.rate * self.min_seconds:
+            await self.banner.clear()
+            return
+        await self.converse(samples, self.recorder.rate)
+
+    def _released_at(self, release: asyncio.Future[Any], pressed: float) -> float | None:
+        """When the key went up after `pressed`, if it has: from the release task, or else straight from the hook
+        (its key-up may still be queued behind a stalled event loop)."""
+        if release.done() and not release.cancelled() and release.exception() is None:
+            return release.result()[1]
+        release_after = getattr(self.ptt, "release_after", None)
+        return release_after(pressed) if release_after is not None else None
+
+    async def voice_event(self) -> dict[str, Any]:
+        """A chat-like event for the transcript, with where the player is (seated or on foot)."""
+        context: dict[str, Any] = {"player": None, "persona": "suit", "ship": None, "shipId": None}
+        try:
+            player = await self.runner.bridge.call("player.context", {}) or {}
+            controlled = player.get("controlled") or {}
+            context["player"] = player.get("player")
+            if controlled.get("gridId"):
+                context.update(persona="ship", ship=controlled.get("gridName"), shipId=controlled.get("gridId"))
+        except BridgeError:
+            pass
+        return {"type": "chat", "source": "voice", "context": context, "data": {}}
+
+    async def converse(self, samples: np.ndarray, rate: int) -> None:
+        await self.banner.show("thinking")
+        try:
+            text = await self.stt.transcribe(wav_bytes(samples, rate))
+        except Exception as e:  # bad key, no quota, network: say so in game, details (not the key) in the terminal
+            self.log(f"! Voice: couldn't transcribe: {e}")
+            await self.banner.clear()
+            await self._post(await self.voice_event(), "[Voice: couldn't transcribe, check the terminal]")
+            return
+        if not text:
+            self.log("(voice: heard nothing)")
+            await self.banner.clear()
+            return
+        event = await self.voice_event()
+        event["text"] = text
+        self.log(f"> {event['context'].get('player')} (voice): {text}")
+        try:
+            async with self.runner.turn_lock:
+                # think() rechecks the link right before dispatch: it may have dropped while recording,
+                # transcribing, waiting for a chat turn or updating the HUD.
+                turn = await self.runner.think(event, f"{context_line(event)}\n{text}", progress=self.banner.using)
+        except ai_core.CommsLost as e:
+            assert self.runner.gate is not None
+            self.log(f"! Comms lost: {e.link.reason}")
+            await self.runner.gate.lost()
+            return
+        except Exception as e:
+            self.log(f"! {e}")
+            await self.banner.clear()
+            await self._post(event, f"I couldn't answer that: {e}")
+            return
+        reply = spoken_text(turn.reply) or turn.reply.strip()
+        if not reply or reply.strip(" .").upper() == SILENT:
+            await self.banner.clear()
+            return
+        self.log(f"< {reply}")
+        await self._post(event, reply)
+        await self.speak(reply)
+
+    async def _post(self, event: dict[str, Any], text: str) -> None:
+        """The reply also goes to chat, to read back later."""
+        try:
+            await self.runner.reply(event, text)
+        except BridgeError:
+            pass
+
+    async def speak(self, text: str) -> None:
+        try:
+            audio = await self.tts.synthesize(text)
+            if self.radio_effect:
+                audio = radio_fx(audio, self.tts.rate)
+            await self.banner.show("transmitting")
+            await self.player.play(audio, self.tts.rate)
+        finally:
+            await self.banner.clear()
+
+
+def build_call(args: argparse.Namespace, runner: Runner, banner: CommsBanner,
+               log: Callable[[str], None] = print, env: dict[str, str] | None = None,
+               openai_client: Any = None, sd: Any = None) -> VoiceCall:
+    """A VoiceCall from the runner's command-line options. Raises VoiceSetupError for anything to fix first."""
+    env = os.environ if env is None else env
+    key = env.get("OPENAI_API_KEY")
+    if not key and openai_client is None:
+        raise VoiceSetupError("--voice needs OPENAI_API_KEY set in the environment (for speech-to-text"
+                              f"{' and replies' if args.tts_provider == 'openai' else ''}).")
+    if openai_client is None:
+        from openai import AsyncOpenAI
+        openai_client = AsyncOpenAI(api_key=key)
+    sd = sd or _sounddevice()
+    ptt = PushToTalk(args.ptt)
+    ptt.validate()
+    mic = resolve_device(args.mic_device, "input", sd)
+    out = resolve_device(args.output_device, "output", sd)
+    model, voice = TTS_DEFAULTS[args.tts_provider]
+    model, voice = args.tts_model or model, args.tts_voice or voice
+    tts: Speaker
+    if args.tts_provider == "elevenlabs":
+        eleven = env.get("ELEVENLABS_API_KEY")
+        if not eleven:
+            raise VoiceSetupError("--tts-provider elevenlabs needs ELEVENLABS_API_KEY set in the environment.")
+        tts = ElevenLabsSpeaker(eleven, model, voice)
+    else:
+        tts = OpenAISpeaker(openai_client, model, voice)
+    stt = OpenAITranscriber(openai_client, args.stt_model)
+    return VoiceCall(runner, ptt, Recorder(mic, sd), Player(out, sd), stt, tts, banner,
+                     radio_effect=args.radio_fx, log=log)

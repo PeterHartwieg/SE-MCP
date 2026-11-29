@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from typing import Any, Callable
 
@@ -195,6 +196,7 @@ class FakeGame:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._server: asyncio.Server | None = None
         self._writers: list[asyncio.StreamWriter] = []
+        self._handlers: set[asyncio.Task[Any]] = set()
 
     @property
     def port(self) -> int:
@@ -211,10 +213,20 @@ class FakeGame:
         # Like the game exiting: drop open connections too (Server.close() leaves them up on 3.11).
         for writer in self._writers:
             writer.close()
+        # Wait for each connection to finish closing before the test's loop shuts down: on Windows a socket read
+        # still in flight at loop teardown can leave the proactor waiting forever (the suite hangs).
+        for writer in self._writers:
+            with contextlib.suppress(ConnectionError, OSError):
+                await writer.wait_closed()
+        if self._handlers:
+            await asyncio.wait(self._handlers)
         await self._server.wait_closed()
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._writers.append(writer)
+        task = asyncio.current_task()
+        if task is not None:
+            self._handlers.add(task)
 
         def send(message: dict[str, Any]) -> None:
             writer.write((json.dumps(message) + "\n").encode())

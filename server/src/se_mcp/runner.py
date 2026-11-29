@@ -2,7 +2,9 @@
 
 The plugin turns those into events; this process long-polls `events.poll` and feeds each one to a single
 long-lived headless Claude Code process (stream-json over stdin/stdout) that has this MCP server's tools. Replies
-go back to wherever the player asked: a local chat line, or the Comms tab conversation.
+go back to wherever the player asked: a local chat line, or the Comms tab conversation. With `--voice`, push-to-talk
+speech joins the same conversation (voice.py); with `--require-ai-core`, the AI only answers while the player has a
+link to a powered [AI-CORE] block (ai_core.py).
 Start it with `uv run se-mcp-runner` in SE-MCP/server while the game is running.
 """
 
@@ -20,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from . import companion
+from . import ai_core, companion
 from .bridge import Bridge, BridgeError
 
 POLL_WAIT_MS = 25000
@@ -126,6 +128,21 @@ class Brain(Protocol):
     async def reset(self) -> None: ...
 
 
+async def overlay_set(bridge: Bridge, elements: list[dict[str, Any]]) -> None:
+    """Draws or updates HUD overlay elements. Cosmetic: no world, or the game gone, is ignored."""
+    try:
+        await bridge.call("overlay.set", {"elements": elements})
+    except BridgeError:
+        pass
+
+
+async def overlay_remove(bridge: Bridge, ids: list[str]) -> None:
+    try:
+        await bridge.call("overlay.remove", {"ids": ids})
+    except BridgeError:
+        pass
+
+
 class StatusHud:
     """A small icon and line of text on the player's HUD saying what the AI is doing: listening, thinking, which
     tool it's using, and how many messages wait. Drawn with the plugin's overlay; refreshed with a ttl, so it
@@ -168,10 +185,7 @@ class StatusHud:
             {"id": self.TEXT, "kind": "text", "text": self.text(), "x": self.x + 0.016, "y": self.y - 0.009,
              "scale": 0.55, "color": color, "background": "#00000060", "ttl": self.TTL},
         ]
-        try:
-            await self.bridge.call("overlay.set", {"elements": elements})
-        except BridgeError:
-            pass  # no world, or the game is gone: the status is cosmetic
+        await overlay_set(self.bridge, elements)
 
     async def busy(self, name: str) -> None:
         self.name, self.state, self.tool, self.started = name, "thinking", None, self.clock()
@@ -187,10 +201,70 @@ class StatusHud:
         await self.draw()
 
     async def clear(self) -> None:
+        await overlay_remove(self.bridge, [self.ICON, self.TEXT])
+
+
+class CommsBanner:
+    """The big line across the top of the HUD for voice calls: comms open, the AI thinking (and which tool it's
+    using), transmitting, or the link to the [AI-CORE] lost. Drawn with the same overlay as the status line."""
+
+    ID = "ai-comms-banner"
+    LABELS = {
+        "open": ("COMMS OPEN — SPEAK", "#66BB6A"),
+        "thinking": ("HAB AI: THINKING...", "#4FC3F7"),
+        "transmitting": ("HAB AI: TRANSMITTING", "#FFB74D"),
+        "lost": ("COMMS LOST — NO LINK TO {tag}", "#EF5350"),
+    }
+    # Long enough to outlast a slow turn; each state is removed when it ends. The lost banner just fades.
+    TTL = 600
+    LOST_TTL = 6
+
+    def __init__(self, bridge: Bridge, tag: str = ai_core.DEFAULT_TAG, x: float = 0.5, y: float = 0.16):
+        self.bridge, self.tag, self.x, self.y = bridge, tag, x, y
+        self.state: str | None = None
+        self.tool: str | None = None
+        self._redraws: set[asyncio.Task[None]] = set()
+
+    def text(self) -> str:
+        if self.state is None:
+            return ""
+        line = self.LABELS[self.state][0].format(tag=self.tag)
+        if self.state == "thinking" and self.tool:
+            line += f" ({self.tool.replace('_', ' ')})"
+        return line
+
+    def color(self) -> str:
+        return self.LABELS[self.state][1] if self.state else ""
+
+    async def draw(self) -> None:
+        if self.state is None:
+            return
+        ttl = self.LOST_TTL if self.state == "lost" else self.TTL
+        await overlay_set(self.bridge, [{
+            "id": self.ID, "kind": "text", "text": self.text(), "x": self.x, "y": self.y, "align": "center",
+            "scale": 1.3, "color": self.color(), "background": "#000000A0", "ttl": ttl}])
+
+    async def show(self, state: str) -> None:
+        if state not in self.LABELS:
+            raise ValueError(f"unknown banner state '{state}'")
+        self.state, self.tool = state, None
+        await self.draw()
+
+    def using(self, tool: str) -> None:
+        """Progress callback: names the tool in flight on the thinking banner."""
+        if self.state != "thinking" or tool == self.tool:
+            return
+        self.tool = tool
         try:
-            await self.bridge.call("overlay.remove", {"ids": [self.ICON, self.TEXT]})
-        except BridgeError:
-            pass
+            task = asyncio.get_running_loop().create_task(self.draw())
+        except RuntimeError:
+            return
+        self._redraws.add(task)
+        task.add_done_callback(self._redraws.discard)
+
+    async def clear(self) -> None:
+        self.state, self.tool = None, None
+        await overlay_remove(self.bridge, [self.ID])
 
 
 def runner_dir() -> Path:
@@ -213,7 +287,7 @@ def context_line(event: dict[str, Any]) -> str:
         where = f"{player} is on foot in their suit"
     if c.get("creative"):
         where += " (creative mode)"
-    source = {"chat": "the chat", "comms": "the Comms tab"}.get(event.get("source") or "", event.get("source") or "the game")
+    source = {"chat": "the chat", "comms": "the Comms tab", "voice": "push-to-talk radio (transcribed speech)"}.get(event.get("source") or "", event.get("source") or "the game")
     when = time.strftime("%H:%M")
     if event.get("type") == "chat":
         return f"[Context: {where}. Sent from {source} at {when}.]"
@@ -285,7 +359,7 @@ class Conversation:
 class Runner:
     def __init__(self, bridge: Bridge, brain: Brain, log: Callable[[str], None] = print,
                  soul: Callable[[], str] = companion.read_soul, status: StatusHud | None = None,
-                 radio: bool = False):
+                 radio: bool = False, gate: ai_core.AiCoreGate | None = None):
         self.bridge = bridge
         self.brain = brain
         self.log = log
@@ -293,10 +367,30 @@ class Runner:
         self.status = status or StatusHud(bridge)
         self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.radio = radio
+        # With --require-ai-core: the AI only answers while the player has a link to its core block.
+        self.gate = gate
+        # One turn at a time across chat, events and voice, so they share the conversation in order.
+        self.turn_lock = asyncio.Lock()
 
-    async def think(self, event: dict[str, Any], text: str) -> Turn:
-        """Ask the brain while the HUD shows it working: elapsed seconds, the tool in use, messages waiting."""
+    async def think(self, event: dict[str, Any], text: str, progress: Progress | None = None) -> Turn:
+        """Ask the brain while the HUD shows it working: elapsed seconds, the tool in use, messages waiting.
+        `progress` is also told each tool's name (the voice banner shows it).
+        With --require-ai-core, the link is checked last, right before the brain is asked (after the HUD update,
+        under the caller's turn lock): raises ai_core.CommsLost when the AI can't be reached."""
         await self.status.busy(ai_name(event, self.soul()))
+        try:
+            lost = await self.link_lost()
+        except Exception:
+            await self.status.idle(True)
+            raise
+        if lost is not None:
+            await self.status.idle()
+            raise ai_core.CommsLost(lost)
+
+        def using(tool: str) -> None:
+            self.status.using(tool)
+            if progress:
+                progress(tool)
 
         async def tick() -> None:
             while True:
@@ -307,7 +401,7 @@ class Runner:
         ticker = asyncio.create_task(tick())
         failed = False
         try:
-            return await self.brain.ask(text, progress=self.status.using)
+            return await self.brain.ask(text, progress=using)
         except Exception:
             failed = True
             raise
@@ -327,10 +421,18 @@ class Runner:
             await self.bridge.call("notify", {"text": line, "kind": "chat", "sender": ai})
 
     async def handle(self, event: dict[str, Any]) -> None:
-        if event.get("type") == "chat":
-            await self.handle_chat(event)
-        else:
-            await self.handle_event(event)
+        async with self.turn_lock:
+            if event.get("type") == "chat":
+                await self.handle_chat(event)
+            else:
+                await self.handle_event(event)
+
+    async def link_lost(self) -> ai_core.Link | None:
+        """With --require-ai-core, the failed link check when the AI can't be reached; otherwise None."""
+        if self.gate is None:
+            return None
+        link = await self.gate.check()
+        return None if link.ok else link
 
     async def handle_chat(self, event: dict[str, Any]) -> None:
         text = (event.get("text") or "").strip()
@@ -340,7 +442,14 @@ class Runner:
             await self.reply(event, "Fresh start. What do you need?")
             return
         try:
+            # think() checks the link right before the brain is asked (after the HUD update): the one chat gate.
             turn = await self.think(event, f"{context_line(event)}\n{text}")
+        except ai_core.CommsLost as e:
+            self.log(f"! Comms lost: {e.link.reason}")
+            assert self.gate is not None
+            await self.gate.lost()
+            await self.reply(event, f"[No signal: {e.link.reason}]")
+            return
         except Exception as e:  # the player should hear about any failure, not just a silent chat
             self.log(f"! {e}")
             await self.reply(event, f"I couldn't answer that: {e}")
@@ -352,6 +461,9 @@ class Runner:
         self.log(f"* {event.get('type')}: {event.get('text')}")
         try:
             turn = await self.think(event, event_message(event))
+        except ai_core.CommsLost as e:
+            self.log(f"! Not passed on, comms lost: {e.link.reason}")
+            return
         except Exception as e:
             self.log(f"! {e}")
             return
@@ -571,13 +683,70 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--radio", action="store_true",
                         help="ask for 1-2 spoken radio-style sentences and flatten markdown in replies")
     parser.add_argument("--timeout", type=float, default=600, help="seconds one answer may take")
+
+    voice = parser.add_argument_group("voice calls (--voice)")
+    voice.add_argument("--voice", action="store_true",
+                       help="push-to-talk voice into the same conversation: OpenAI speech-to-text, spoken replies "
+                            "over a radio effect (needs OPENAI_API_KEY; implies --radio)")
+    voice.add_argument("--ptt", default="v",
+                       help="push-to-talk key, held while speaking: a letter, a key name like f13 or ctrl_r, "
+                            "or mouse4/mouse5 (default: v)")
+    voice.add_argument("--mic-device", help="microphone: a number or part of a name from --list-audio-devices")
+    voice.add_argument("--output-device",
+                       help="where replies play: a number or part of a name from --list-audio-devices "
+                            "(e.g. a SteelSeries Sonar channel for its own OBS track)")
+    voice.add_argument("--list-audio-devices", action="store_true",
+                       help="print the input and output audio devices and exit")
+    voice.add_argument("--stt-model", default="gpt-4o-mini-transcribe",
+                       help="OpenAI transcription model (default: gpt-4o-mini-transcribe; also whisper-1)")
+    voice.add_argument("--tts-provider", choices=("openai", "elevenlabs"), default="openai",
+                       help="who speaks the replies (default: openai; elevenlabs needs ELEVENLABS_API_KEY)")
+    voice.add_argument("--tts-voice", help="voice for replies (default: fable on OpenAI, George on ElevenLabs)")
+    voice.add_argument("--tts-model",
+                       help="speech model (default: gpt-4o-mini-tts on OpenAI, eleven_multilingual_v2 on ElevenLabs)")
+    voice.add_argument("--no-radio-fx", dest="radio_fx", action="store_false",
+                       help="play replies clean, without the radio band-pass and squelch click")
+
+    core = parser.add_argument_group("physical AI core (--require-ai-core)")
+    core.add_argument("--require-ai-core", action="store_true",
+                      help="only answer while a powered block tagged --ai-core-tag is on your grids and you're "
+                           "seated on that grid or in range of its antennas; otherwise comms are lost")
+    core.add_argument("--ai-core-tag", default=ai_core.DEFAULT_TAG,
+                      help=f"name tag of the AI core block (default: {ai_core.DEFAULT_TAG})")
     return parser
+
+
+async def run_all(runner: Runner, call: Any | None = None) -> None:
+    """The chat/event runner, plus the voice call loop when --voice is on. Voice is a sidecar: if it fails (a
+    microphone that won't open, say), chat, Comms and watches carry on without it."""
+    if call is None:
+        await runner.run()
+        return
+
+    async def voice() -> None:
+        try:
+            await call.run()
+        except Exception as e:
+            runner.log(f"! Voice calls stopped: {e}. Chat, Comms and watches still work.")
+
+    sidecar = asyncio.create_task(voice())
+    try:
+        await runner.run()
+    finally:
+        sidecar.cancel()
+        await asyncio.gather(sidecar, return_exceptions=True)
 
 
 def main() -> None:
     args = build_parser().parse_args()
+    if args.list_audio_devices:
+        from . import voice
+        print(voice.list_audio_devices())
+        return
     if not args.claude:
         sys.exit("Couldn't find the claude CLI on PATH; pass --claude <path>.")
+    # Spoken replies need the radio reply style.
+    radio = args.radio or args.voice
 
     def log(line: str) -> None:
         print(line, flush=True)
@@ -589,15 +758,38 @@ def main() -> None:
         idle_reset_seconds=idle_reset_seconds(args.idle_reset_hours),
     ).load()
     brain = ClaudeBrain(args.claude, directory, conversation, args.model, args.timeout, log,
-                        effort=args.effort, radio=args.radio)
+                        effort=args.effort, radio=radio)
+    bridge = Bridge()
+    runner = Runner(bridge, brain, log, radio=radio)
+    banner = CommsBanner(bridge, args.ai_core_tag)
+    call = None
+    if args.voice:
+        from . import voice
+        try:
+            call = voice.build_call(args, runner, banner, log)
+        except voice.VoiceSetupError as e:
+            sys.exit(str(e))
+    if args.require_ai_core:
+        static = call.play_static if call else None
+        if static is None:  # no --voice: still play the dead channel, on --output-device
+            try:
+                from . import voice
+                static = voice.static_player(args.output_device)
+            except Exception as e:  # sounddevice/PortAudio missing, or no such device: banner and reply only
+                log(f"(No lost-comms static: {e})")
+        runner.gate = ai_core.AiCoreGate(bridge, args.ai_core_tag, banner, static=static, log=log)
     idle = ("No idle session reset." if args.idle_reset_hours <= 0
             else f"Idle reset after {args.idle_reset_hours:g} hours.")
-    radio = ", radio replies" if args.radio else ""
+    extras = ", radio replies" if radio else ""
     print(f"SE-MCP companion: answering '/ai' chat, the Comms tab and watches with {args.claude} "
-          f"(model {args.model}, effort {args.effort}{radio}).\n"
+          f"(model {args.model}, effort {args.effort}{extras}).\n"
           f"Personality: {companion.soul_path()}. {idle} Ctrl+C to stop.", flush=True)
+    if call:
+        print(f"Voice: hold '{args.ptt}' to talk ({call.describe()}).", flush=True)
+    if args.require_ai_core:
+        print(f"AI core: answers only with a link to a powered '{args.ai_core_tag}' block.", flush=True)
     try:
-        asyncio.run(Runner(Bridge(), brain, log, radio=args.radio).run())
+        asyncio.run(run_all(runner, call))
     except KeyboardInterrupt:
         pass
 
