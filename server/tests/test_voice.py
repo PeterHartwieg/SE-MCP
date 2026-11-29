@@ -1180,25 +1180,60 @@ def test_stream_resampler_matches_a_whole_buffer_resample():
 
 
 class FakeOutputStream:
-    def __init__(self, sd, **kwargs):
-        self.kwargs, self.written, self.events = kwargs, [], []
+    """A callback-mode output device: a thread pulls BLOCK frames every 10 ms (10x real time) while started.
+    Like WDM-KS it refuses blocking streams; like PortAudio, stop/abort return only once the callback is done."""
+
+    BLOCK = 4800
+
+    def __init__(self, sd, callback=None, **kwargs):
+        if callback is None:
+            raise RuntimeError("Blocking API not supported yet")  # what WDM-KS says to a blocking stream
+        self.callback, self.kwargs, self.events, self.blocks = callback, kwargs, [], []
+        self.closed, self.misuse = False, []
+        self._running = threading.Event()
+        self._thread: threading.Thread | None = None
         sd.outputs.append(self)
+
+    def _device(self):
+        while self._running.is_set():
+            if self.closed:
+                self.misuse.append("callback after close")
+            buf = np.full((self.BLOCK, self.kwargs["channels"]), np.nan, dtype=np.float32)
+            self.callback(buf, self.BLOCK, None, None)
+            self.blocks.append(buf.copy())
+            time.sleep(0.01)
 
     def start(self):
         self.events.append("start")
+        self._running.set()
+        self._thread = threading.Thread(target=self._device, daemon=True)
+        self._thread.start()
 
-    def write(self, frames):
-        self.written.append(frames)
-        self.events.append("write")
+    def _halt(self, event):
+        self._running.clear()
+        if self._thread is not None:
+            self._thread.join()
+        self.events.append(event)
 
     def stop(self):
-        self.events.append("stop")
+        self._halt("stop")
 
     def abort(self):
-        self.events.append("abort")
+        self._halt("abort")
 
     def close(self):
+        if self._running.is_set():
+            self.misuse.append("closed while running")
+        self.closed = True
         self.events.append("close")
+
+    def played(self) -> np.ndarray:
+        blocks = list(self.blocks)
+        return np.concatenate(blocks) if blocks else np.zeros((0, self.kwargs["channels"]), np.float32)
+
+    def voiced(self) -> int:
+        """Frames of sound so far (not the silence the callback fills gaps with)."""
+        return int(np.count_nonzero(np.abs(self.played()[:, 0]) > 1e-4))
 
 
 class StreamingSD(FakeSD):
@@ -1255,6 +1290,20 @@ def streaming_call(game, sd, client, fx=True, echo=False):
                            radio_effect=fx, log=lambda _: None, echo_chat=echo)
 
 
+
+
+async def wait_for(condition, tries: int = 300) -> None:
+    for _ in range(tries):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never came true")
+
+
+# The opening click and gap at 48 kHz: anything voiced beyond this is the reply itself.
+CLICK_FRAMES = int(48000 * 0.07)
+
+
 async def test_streamed_reply_starts_playing_before_the_tts_finishes():
     sd = StreamingSD()
     pcm = (tone(500, 24000, 0.3) * 32767).astype("<i2").tobytes()
@@ -1263,19 +1312,17 @@ async def test_streamed_reply_starts_playing_before_the_tts_finishes():
     async with FakeGame(handlers()) as game:
         call = streaming_call(game, sd, client)
         task = asyncio.create_task(call.on_press())
-        for _ in range(300):
-            if sd.outputs and len(sd.outputs[0].written) >= 2:
-                break
-            await asyncio.sleep(0.01)
+        await wait_for(lambda: sd.outputs and sd.outputs[0].voiced() > CLICK_FRAMES + 2000)
         out, = sd.outputs
-        assert client.sent == 1 and len(out.written) >= 2  # click + first chunk already playing
-        assert banners(game)[-1] == "HAB AI: TRANSMITTING"
+        assert client.sent == 1  # the first chunk is already playing while the rest is generated
+        await wait_for(lambda: banners(game)[-1:] == ["HAB AI: TRANSMITTING"])
         gate.set()
         await task
     assert out.kwargs["samplerate"] == 48000 and out.kwargs["channels"] == 2 and out.kwargs["device"] == 1
-    assert out.events[0] == "start" and out.events[-2:] == ["stop", "close"]  # drained, then closed
-    frames = np.concatenate(out.written)
-    assert len(frames) > len(pcm)  # the voice at 48 kHz (2 x samples) plus the squelch clicks
+    assert out.events == ["start", "stop", "close"] and out.misuse == []  # drained, then closed
+    frames = out.played()
+    assert not np.isnan(frames).any()  # every callback buffer filled, silence where audio hadn't arrived
+    assert out.voiced() > len(pcm)  # the voice at 48 kHz (2 x samples) plus the squelch clicks
     assert frames.shape[1] == 2 and float(np.max(np.abs(frames))) <= 0.81
     assert sd.played == [] and chats(game) == [] and banners(game)[-1] == "-"
 
@@ -1286,26 +1333,88 @@ async def test_streamed_reply_without_radio_fx_plays_the_clean_audio():
     async with FakeGame(handlers()) as game:
         call = streaming_call(game, sd, StreamingOpenAI([pcm]), fx=False, echo=True)
         await call.on_press()
-    played = np.concatenate(sd.outputs[0].written)[:, 0]
-    assert abs(len(played) - len(pcm)) <= 2  # just the voice, resampled to 48 kHz: no clicks
+    played = np.trim_zeros(sd.outputs[0].played()[:, 0])
+    assert abs(len(played) - len(pcm)) <= 4  # just the voice, resampled to 48 kHz: no clicks
     assert float(np.max(np.abs(played))) == pytest.approx(0.25, abs=0.01)
     assert chats(game) == [("Hab AI", "Copy that.")]  # --voice-echo-chat
+
+
+async def test_a_slow_hud_update_does_not_hold_back_the_first_audio():
+    sd = StreamingSD()
+    pcm = (tone(500, 24000, 0.3) * 32767).astype("<i2").tobytes()
+    gate, hud = asyncio.Event(), asyncio.Event()
+    async with FakeGame(handlers()) as game:
+        call = streaming_call(game, sd, StreamingOpenAI([pcm[:4801], pcm[4801:]], gate))
+        real_show = call.banner.show
+
+        async def show(state):
+            if state == "transmitting":
+                await hud.wait()  # the game is busy: the overlay RPC hangs
+            await real_show(state)
+
+        call.banner.show = show
+        task = asyncio.create_task(call.on_press())
+        await wait_for(lambda: sd.outputs and sd.outputs[0].voiced() > CLICK_FRAMES + 2000)
+        assert "HAB AI: TRANSMITTING" not in banners(game)  # audio is out while the HUD update is pending
+        hud.set()
+        gate.set()
+        await task
+    assert banners(game)[-2:] == ["HAB AI: TRANSMITTING", "-"]  # shown, then cleared after it: never left up
+
+
+async def test_cancelling_playback_stops_the_device_before_closing_it():
+    sd = StreamingSD()
+    pcm = (tone(500, 24000, 0.3) * 32767).astype("<i2").tobytes()
+    async with FakeGame(handlers()) as game:
+        call = streaming_call(game, sd, StreamingOpenAI([pcm[:4801], pcm[4801:]], asyncio.Event()))  # never ends
+        task = asyncio.create_task(call.speak("Copy that."))
+        await wait_for(lambda: sd.outputs and sd.outputs[0].voiced() > CLICK_FRAMES)
+        task.cancel()  # Ctrl+C mid-reply
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    out, = sd.outputs
+    assert out.events == ["start", "abort", "close"] and out.misuse == []
+    assert banners(game)[-1] == "-"
+
+
+async def test_cancelling_while_the_device_opens_still_closes_it():
+    sd = StreamingSD()
+    entered, resume = threading.Event(), threading.Event()
+    real = sd.OutputStream
+
+    def slow_open(**kwargs):
+        entered.set()
+        resume.wait(5)  # the driver takes its time
+        return real(**kwargs)
+
+    sd.OutputStream = slow_open
+    pcm = (tone(500, 24000, 0.3) * 32767).astype("<i2").tobytes()
+    async with FakeGame(handlers()) as game:
+        call = streaming_call(game, sd, StreamingOpenAI([pcm]))
+        task = asyncio.create_task(call.speak("Copy that."))
+        await asyncio.to_thread(entered.wait, 5)
+        await asyncio.sleep(0.05)  # the first chunk is in, waiting for the device
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()  # cleanup waits for the stream that's still opening
+        resume.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    out, = sd.outputs
+    assert out.events == ["start", "abort", "close"] and out.misuse == []
 
 
 async def test_a_tts_stream_that_fails_midway_aborts_playback():
     sd = StreamingSD()
     logged = []
     async with FakeGame(handlers()) as game:
-        call = streaming_call(game, sd, StreamingOpenAI([b"\x00\x10" * 1200], fail=RuntimeError("stream reset")))
+        call = streaming_call(game, sd, StreamingOpenAI([bytes([0, 16]) * 1200], fail=RuntimeError("stream reset")))
         call.log = logged.append
         call.ptt.presses.put_nowait(True)
         task = asyncio.create_task(call.run())
-        for _ in range(300):
-            if "! Voice: stream reset" in logged:
-                break
-            await asyncio.sleep(0.01)
+        await wait_for(lambda: "! Voice: stream reset" in logged)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
     assert logged.count("! Voice: stream reset") == 1 and chats(game) == []
-    assert sd.outputs[0].events[-2:] == ["abort", "close"]
+    assert sd.outputs[0].events == ["start", "abort", "close"] and sd.outputs[0].misuse == []

@@ -487,36 +487,86 @@ class Player:
         info = sd.query_devices(self.device, "output")
         out_rate = int(info["default_samplerate"])
         channels = max(1, min(2, int(info["max_output_channels"])))
-        stream = sd.OutputStream(device=self.device, samplerate=out_rate, channels=channels, dtype="float32")
-        stream.start()
-        return PlaybackStream(stream, StreamResampler(rate, out_rate), channels)
+        playback = PlaybackStream(StreamResampler(rate, out_rate), channels, out_rate)
+        # Callback mode, like sounddevice.play(): WDM-KS and some other host APIs refuse blocking writes.
+        playback.stream = sd.OutputStream(device=self.device, samplerate=out_rate, channels=channels,
+                                          dtype="float32", callback=playback.callback)
+        playback.stream.start()
+        return playback
 
 
 class PlaybackStream:
-    """One reply playing on an open sounddevice.OutputStream; write() as audio arrives, close() when done."""
+    """One reply playing on an open callback-mode sounddevice.OutputStream. write() queues audio as it arrives
+    (no native call, so nothing to race at shutdown); the device's callback plays it out; close() drains or aborts.
+    Writers wait while more than MAX_QUEUED_SECONDS are queued."""
 
-    def __init__(self, stream: Any, resampler: StreamResampler, channels: int):
-        self.stream, self.resampler, self.channels = stream, resampler, channels
+    MAX_QUEUED_SECONDS = 5.0
 
-    def write_blocking(self, samples: np.ndarray) -> None:
+    def __init__(self, resampler: StreamResampler, channels: int, rate: int):
+        self.resampler, self.channels, self.rate = resampler, channels, rate
+        self.stream: Any = None
+        self._lock = threading.Lock()
+        self._queue: deque[np.ndarray] = deque()
+        self._queued = 0  # frames waiting in _queue
+        self._ended = False
+        self._played_out = threading.Event()  # set by the callback once the ended queue has run dry
+
+    def callback(self, outdata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+        """PortAudio's thread: the next `frames` of queued audio, silence where there's none (yet)."""
+        filled = 0
+        with self._lock:
+            while filled < frames and self._queue:
+                head = self._queue[0]
+                take = min(len(head), frames - filled)
+                outdata[filled:filled + take] = head[:take, None]
+                if take == len(head):
+                    self._queue.popleft()
+                else:
+                    self._queue[0] = head[take:]
+                filled += take
+                self._queued -= take
+            if self._ended and not self._queue:
+                self._played_out.set()
+        outdata[filled:] = 0
+
+    def write_now(self, samples: np.ndarray) -> None:
         data = self.resampler(samples)
         if len(data):
-            self.stream.write(np.ascontiguousarray(np.repeat(data[:, None], self.channels, axis=1)))
+            with self._lock:
+                self._queue.append(data)
+                self._queued += len(data)
 
     async def write(self, samples: np.ndarray) -> None:
-        await asyncio.to_thread(self.write_blocking, samples)
+        while self._queued > self.MAX_QUEUED_SECONDS * self.rate:
+            await asyncio.sleep(0.02)
+        self.write_now(samples)
 
     def close_blocking(self, drain: bool = True) -> None:
         try:
             if drain:
-                self.stream.stop()  # waits for what's buffered to play out
+                self.stream.stop()  # lets the last callback buffer play out
             else:
                 self.stream.abort()
         finally:
             self.stream.close()
 
     async def close(self, drain: bool = True) -> None:
-        await asyncio.to_thread(self.close_blocking, drain)
+        """drain=True: waits for the queued audio to play, then stops; False: cuts it off. Either way the stream is
+        closed in a worker thread that's waited for even if this is cancelled, so it's never left half-closed."""
+        try:
+            if drain:
+                with self._lock:
+                    self._ended = True
+                    if not self._queue:
+                        self._played_out.set()
+                deadline = time.monotonic() + self._queued / self.rate + 2.0  # a stalled device can't hang us
+                while not self._played_out.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            drain = False
+            raise
+        finally:
+            await _finish_in_thread(lambda: self.close_blocking(drain))
 
 
 def static_player(output_device: str | int | None = None, sd: Any = None) -> Callable[[], Awaitable[None]]:
@@ -923,15 +973,19 @@ class VoiceCall:
         and straight to the output stream, which opens while the request is in flight."""
         rate = self.tts.rate
         fx = RadioFX(rate) if self.radio_effect else None
-        opening = asyncio.ensure_future(_finish_in_thread(lambda: self.player.open_stream(rate)))
+        # The device opens while the request is in flight. Shielded: a cancellation mustn't lose a stream that
+        # opened anyway, so cleanup always gets it to close.
+        opening = asyncio.ensure_future(asyncio.to_thread(self.player.open_stream, rate))
         out: PlaybackStream | None = None
+        banner: asyncio.Future[None] | None = None
         drained = False
         try:
             async with contextlib.aclosing(self.tts.stream(text)) as chunks:  # ends the HTTP stream on errors
                 async for chunk in chunks:
                     if out is None:
-                        out = await opening
-                        await self.banner.show("transmitting")
+                        out = await asyncio.shield(opening)
+                        # The HUD update runs alongside: a slow game mustn't hold back the first audio.
+                        banner = asyncio.ensure_future(self.banner.show("transmitting"))
                         if fx is not None:
                             await out.write(fx.start())
                     await out.write(fx.process(chunk) if fx is not None else chunk)
@@ -939,12 +993,18 @@ class VoiceCall:
                 await out.write(fx.finish())
             drained = True
         finally:
-            if out is None:  # no audio came (or it failed first): close the device once it has opened
-                result = (await asyncio.gather(opening, return_exceptions=True))[0]
-                if not isinstance(result, BaseException):
-                    out = result
-            if out is not None:
-                await out.close(drain=drained)
+            if out is None:  # no audio came, it failed first, or we were cancelled: close the device once open
+                while not opening.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait({opening})
+                if not opening.cancelled() and opening.exception() is None:
+                    out = opening.result()
+            try:
+                if out is not None:
+                    await out.close(drain=drained)
+            finally:
+                if banner is not None:  # finish the show before speak() clears the banner
+                    await asyncio.gather(banner, return_exceptions=True)
 
 
 def build_call(args: argparse.Namespace, runner: Runner, banner: CommsBanner,
