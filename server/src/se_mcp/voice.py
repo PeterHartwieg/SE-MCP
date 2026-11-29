@@ -2,7 +2,8 @@
 
 Hold the PTT key -> the mic is captured -> OpenAI transcribes it -> the transcript is one more turn in the runner's
 persistent session (all the game tools) -> the reply is spoken with OpenAI (or ElevenLabs) TTS through a radio
-band-pass and squelch click, on the output device of your choice. A HUD banner says what's happening.
+band-pass and squelch click, on the output device of your choice. A HUD banner says what's happening. OpenAI speech
+is streamed: playback starts on its first chunk, through a radio effect that works chunk by chunk.
 
 Audio devices (sounddevice), the key hook (pynput) and the API clients are imported when a call is built, so the
 pure parts here (effects, banners, routing) need none of them.
@@ -19,7 +20,7 @@ import threading
 import time
 import wave
 from collections import deque
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
 
 import numpy as np
 
@@ -31,23 +32,34 @@ TTS_RATE = 24000  # both providers' raw PCM output: 16-bit mono at 24 kHz
 DEFAULT_STT_MODEL = "gpt-4o-mini-transcribe"
 TTS_DEFAULTS = {
     # provider: (model, voice)
-    "openai": ("gpt-4o-mini-tts", "fable"),
+    "openai": ("gpt-4o-mini-tts", "ash"),
     "elevenlabs": ("eleven_multilingual_v2", "JBFqnCBsd6RMkjVDRZzb"),  # "George", a premade British voice
 }
 ELEVENLABS_URL = "https://api.elevenlabs.io"
 
-# How the reply is acted (gpt-4o-mini-tts `instructions`).
+# How the reply is acted (gpt-4o-mini-tts `instructions`; --tts-instructions replaces it).
 VOICE_INSTRUCTIONS = (
-    "Voice: a calm, dryly witty British shipboard AI, speaking over a Mars habitat radio link. "
-    "Tone: measured, crisp and understated; unflappable, with a faint wry edge, never theatrical. "
-    "Pacing: steady and unhurried, clean consonants, brief pauses between clauses, like a concise status report. "
-    "Emotion: quiet confidence; concern shows only as precision, never as alarm."
+    "Voice: the habitat's shipboard AI, talking to its engineer over a Mars habitat radio link: lively, "
+    "dryly witty and quick, with a crisp synthetic precision. "
+    "Delivery: expressive and animated, never monotone. Real pitch movement within each sentence, lift on "
+    "questions, lean on the key word, and land the punchline with a beat of comedic timing. "
+    "Tone: confident, a little smug, affectionate; deadpan jokes delivered with a wink, never a cartoon robot "
+    "and never theatrical. "
+    "Pacing: brisk and conversational, a short pause before the wry bit; urgent and clipped when something "
+    "is actually wrong."
 )
 # Helps transcription with the game's vocabulary.
 STT_PROMPT = ("A Space Engineers player talking to their habitat AI over radio: grids, thrusters, hydrogen, oxygen, "
               "refinery, assembler, antenna, connector, rover, drill, ice, uranium, [AI-CORE].")
 # Clips shorter than this are a stray tap of the key, not speech.
 MIN_CLIP_SECONDS = 0.35
+# Silence trimming before transcription: 10 ms frames quieter than this (RMS, and 8% of the loudest frame) are
+# silence; the speech keeps this much padding on each side so the first and last syllable aren't clipped.
+SILENCE_FLOOR = 0.008
+SILENCE_RELATIVE = 0.08
+SILENCE_PAD_SECONDS = 0.2
+# Streamed TTS is read in pieces this big (50 ms of 24 kHz 16-bit PCM).
+STREAM_CHUNK_BYTES = 2400
 # How far back the mic's frame clock looks for a promptly delivered block (inputs without timestamps).
 FRAME_CLOCK_WINDOW = 5.0
 
@@ -110,18 +122,135 @@ def squelch_click(rate: int, seconds: float = 0.03, level: float = 0.18, seed: i
     return burst / peak * level
 
 
+def band_pass_taps(rate: int, low: float = 300.0, high: float = 3400.0, count: int = 257) -> np.ndarray:
+    """A linear-phase (Blackman-windowed sinc) FIR band-pass, for filtering a stream chunk by chunk."""
+    n = np.arange(count) - (count - 1) / 2
+    lowpass = lambda cut: 2 * cut / rate * np.sinc(2 * cut / rate * n)  # noqa: E731
+    return ((lowpass(high) - lowpass(low)) * np.blackman(count)).astype(np.float32)
+
+
+class StreamFilter:
+    """An FIR filter that keeps its history between chunks: the output is the same however the input is cut."""
+
+    def __init__(self, taps: np.ndarray):
+        self.taps = taps
+        self._history = np.zeros(len(taps) - 1, dtype=np.float32)
+
+    def __call__(self, chunk: np.ndarray) -> np.ndarray:
+        if len(chunk) == 0:
+            return chunk.astype(np.float32)
+        data = np.concatenate([self._history, chunk.astype(np.float32)])
+        self._history = data[len(data) - len(self._history):]
+        return np.convolve(data, self.taps, mode="valid").astype(np.float32)
+
+    @property
+    def tail(self) -> int:
+        """Samples still inside the filter once the input ends."""
+        return len(self._history)
+
+
+class RadioFX:
+    """The radio voice, streamable: feed TTS chunks to process() as they arrive and play each result at once.
+    A short metallic comb resonance and a little ring-mod shimmer give it the synthetic AI sheen; the 300-3400 Hz
+    band-pass, soft drive (compression) and hiss make it a radio; start() and finish() are the squelch clicks."""
+
+    COMB_SECONDS = 0.008  # metallic resonance (~125 Hz comb)
+    COMB_FEEDBACK = 0.35
+    SHIMMER_HZ = 95.0  # ring-mod carrier
+    SHIMMER_WET = 0.12
+    DRIVE = 2.0
+    LEVEL = 0.8
+    HISS = 0.004
+
+    def __init__(self, rate: int, seed: int | None = None):
+        self.rate, self.seed = rate, seed
+        self._rng = np.random.default_rng(seed)
+        self._voice = StreamFilter(band_pass_taps(rate))
+        self._hiss = StreamFilter(band_pass_taps(rate))
+        self._delay = max(1, int(round(rate * self.COMB_SECONDS)))
+        self._comb = np.zeros(self._delay, dtype=np.float32)  # the comb's last `delay` outputs
+        self._phase = 0  # samples since the start, for the shimmer carrier
+
+    def start(self) -> np.ndarray:
+        """The opening squelch click and a breath of open channel."""
+        return np.concatenate([squelch_click(self.rate, seed=self.seed), np.zeros(int(self.rate * 0.04), np.float32)])
+
+    def _comb_filter(self, x: np.ndarray) -> np.ndarray:
+        """y[n] = x[n] + g * y[n - delay], a segment of at most `delay` samples at a time (vectorised)."""
+        out = np.empty_like(x)
+        for i in range(0, len(x), self._delay):
+            segment = x[i:i + self._delay]
+            y = segment + self.COMB_FEEDBACK * self._comb[:len(segment)]
+            self._comb = np.concatenate([self._comb[len(segment):], y])
+            out[i:i + len(segment)] = y
+        return out * (1 - self.COMB_FEEDBACK)  # unity gain at the resonant peaks
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        x = np.asarray(chunk, dtype=np.float32)
+        if len(x) == 0:
+            return x
+        metallic = self._comb_filter(x)
+        t = (self._phase + np.arange(len(x))) / self.rate
+        self._phase += len(x)
+        carrier = np.sin(2 * np.pi * self.SHIMMER_HZ * t).astype(np.float32)
+        shimmered = (1 - self.SHIMMER_WET) * metallic + self.SHIMMER_WET * metallic * carrier
+        voice = self._voice(shimmered)
+        voice = self.LEVEL * np.tanh(voice * self.DRIVE)
+        hiss = self._hiss(self._rng.normal(0, 1, len(x)).astype(np.float32)) * self.HISS
+        return np.clip(voice + hiss, -self.LEVEL, self.LEVEL).astype(np.float32)
+
+    def finish(self) -> np.ndarray:
+        """What's left in the filters, then the closing squelch click."""
+        tail = self.process(np.zeros(self._voice.tail, dtype=np.float32))
+        click = squelch_click(self.rate, 0.05, 0.22, seed=None if self.seed is None else self.seed + 1)
+        return np.concatenate([tail, np.zeros(int(self.rate * 0.04), np.float32), click])
+
+
 def radio_fx(samples: np.ndarray, rate: int, seed: int | None = None) -> np.ndarray:
-    """Radio voice: 300-3400 Hz band-pass, a touch of drive and hiss, and a squelch click at each end."""
-    voice = band_pass(samples, rate)
-    voice = np.tanh(voice * 1.8) / np.tanh(1.8)
-    rng = np.random.default_rng(seed)
-    hiss = band_pass(rng.normal(0, 1, len(voice)).astype(np.float32), rate) * 0.004
-    voice = voice + hiss
-    peak = float(np.max(np.abs(voice))) or 1.0
-    voice = voice / peak * 0.8
-    gap = np.zeros(int(rate * 0.04), dtype=np.float32)
-    return np.concatenate([squelch_click(rate, seed=seed), gap, voice.astype(np.float32), gap,
-                           squelch_click(rate, 0.05, 0.22, seed=None if seed is None else seed + 1)])
+    """The whole RadioFX chain on a finished buffer (the non-streamed providers)."""
+    fx = RadioFX(rate, seed)
+    return np.concatenate([fx.start(), fx.process(samples), fx.finish()])
+
+
+def trim_silence(samples: np.ndarray, rate: int, pad: float = SILENCE_PAD_SECONDS,
+                 floor: float = SILENCE_FLOOR, relative: float = SILENCE_RELATIVE) -> np.ndarray:
+    """The clip without its leading and trailing silence, keeping `pad` seconds around the speech. Empty when the
+    whole clip is silence."""
+    if len(samples) == 0:
+        return samples
+    frame = max(1, int(rate * 0.01))
+    count = len(samples) // frame + (1 if len(samples) % frame else 0)
+    padded = np.zeros(count * frame, dtype=np.float32)
+    padded[:len(samples)] = samples
+    levels = np.sqrt(np.mean(np.square(padded.reshape(count, frame)), axis=1))
+    loud = np.flatnonzero(levels >= max(floor, relative * float(levels.max())))
+    if len(loud) == 0:
+        return np.zeros(0, dtype=np.float32)
+    keep = int(rate * pad)
+    start = max(0, int(loud[0]) * frame - keep)
+    end = min(len(samples), (int(loud[-1]) + 1) * frame + keep)
+    return samples[start:end]
+
+
+class StreamResampler:
+    """Linear-interpolation resampling that carries its position across chunks (no seams between them)."""
+
+    def __init__(self, source: int, target: int):
+        self.step = source / target
+        self._pos = 0.0  # where the next output sample falls, in samples of the buffer below
+        self._last: np.ndarray | None = None  # the previous chunk's last sample, index 0 of the next buffer
+
+    def __call__(self, chunk: np.ndarray) -> np.ndarray:
+        chunk = np.asarray(chunk, dtype=np.float32)
+        if self.step == 1.0 or len(chunk) == 0:
+            return chunk
+        data = chunk if self._last is None else np.concatenate([self._last, chunk])
+        end = len(data) - 1
+        positions = np.arange(self._pos, end + 1e-9, self.step) if end >= self._pos else np.zeros(0)
+        out = np.interp(positions, np.arange(len(data)), data).astype(np.float32)
+        self._pos = (positions[-1] + self.step if len(positions) else self._pos) - end
+        self._last = data[-1:]
+        return out
 
 
 def dead_channel_static(rate: int, seconds: float = 1.8, seed: int | None = None) -> np.ndarray:
@@ -352,6 +481,111 @@ class Player:
     async def play(self, samples: np.ndarray, rate: int) -> None:
         await asyncio.to_thread(self.play_blocking, samples, rate)
 
+    def open_stream(self, rate: int) -> PlaybackStream:
+        """An output stream that plays chunks as they're written (streamed TTS). Blocks while the device opens."""
+        sd = self.sd or _sounddevice()
+        info = sd.query_devices(self.device, "output")
+        out_rate = int(info["default_samplerate"])
+        channels = max(1, min(2, int(info["max_output_channels"])))
+        playback = PlaybackStream(StreamResampler(rate, out_rate), channels, out_rate)
+        # Callback mode, like sounddevice.play(): WDM-KS and some other host APIs refuse blocking writes.
+        playback.stream = sd.OutputStream(device=self.device, samplerate=out_rate, channels=channels,
+                                          dtype="float32", callback=playback.callback)
+        playback.stream.start()
+        playback._last_pull = time.monotonic()  # a slow open isn't a stall: the clock starts once it's running
+        return playback
+
+
+class PlaybackError(Exception):
+    """The output device stopped playing a streamed reply."""
+
+
+class PlaybackStream:
+    """One reply playing on an open callback-mode sounddevice.OutputStream. write() queues audio as it arrives
+    (no native call, so nothing to race at shutdown); the device's callback plays it out; close() drains or aborts.
+    Writers wait while more than MAX_QUEUED_SECONDS are queued. A device that stops asking for audio (inactive,
+    or no callback for STALL_SECONDS) raises PlaybackError from write() or close() instead of hanging the call."""
+
+    MAX_QUEUED_SECONDS = 5.0
+    STALL_SECONDS = 2.0
+
+    def __init__(self, resampler: StreamResampler, channels: int, rate: int):
+        self.resampler, self.channels, self.rate = resampler, channels, rate
+        self.stream: Any = None
+        self._lock = threading.Lock()
+        self._queue: deque[np.ndarray] = deque()
+        self._queued = 0  # frames waiting in _queue
+        self._ended = False
+        self._played_out = threading.Event()  # set by the callback once the ended queue has run dry
+        self._last_pull = time.monotonic()  # when the callback last ran (or the stream started)
+
+    def callback(self, outdata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+        """PortAudio's thread: the next `frames` of queued audio, silence where there's none (yet)."""
+        filled = 0
+        self._last_pull = time.monotonic()
+        with self._lock:
+            while filled < frames and self._queue:
+                head = self._queue[0]
+                take = min(len(head), frames - filled)
+                outdata[filled:filled + take] = head[:take, None]
+                if take == len(head):
+                    self._queue.popleft()
+                else:
+                    self._queue[0] = head[take:]
+                filled += take
+                self._queued -= take
+            if self._ended and not self._queue:
+                self._played_out.set()
+        outdata[filled:] = 0
+
+    def write_now(self, samples: np.ndarray) -> None:
+        data = self.resampler(samples)
+        if len(data):
+            with self._lock:
+                self._queue.append(data)
+                self._queued += len(data)
+
+    def check(self) -> None:
+        """Raises PlaybackError when the device has stopped playing what's queued."""
+        if self.stream is not None and getattr(self.stream, "active", True) is False:
+            raise PlaybackError("the output device stopped")
+        if time.monotonic() - self._last_pull > self.STALL_SECONDS:
+            raise PlaybackError(f"the output device stopped playing (no audio pulled for {self.STALL_SECONDS:g}s)")
+
+    async def write(self, samples: np.ndarray) -> None:
+        while self._queued > self.MAX_QUEUED_SECONDS * self.rate:
+            self.check()
+            await asyncio.sleep(0.02)
+        self.write_now(samples)
+
+    def close_blocking(self, drain: bool = True) -> None:
+        try:
+            if drain:
+                self.stream.stop()  # lets the last callback buffer play out
+            else:
+                self.stream.abort()
+        finally:
+            self.stream.close()
+
+    async def close(self, drain: bool = True) -> None:
+        """drain=True: waits for the queued audio to play, then stops; False: cuts it off. Either way the stream is
+        closed in a worker thread that's waited for even if this is cancelled, so it's never left half-closed.
+        A device that stops playing while draining is aborted and raises PlaybackError (the audio didn't play)."""
+        try:
+            if drain:
+                with self._lock:
+                    self._ended = True
+                    if not self._queue:
+                        self._played_out.set()
+                while not self._played_out.is_set():
+                    self.check()
+                    await asyncio.sleep(0.01)
+        except BaseException:  # cancelled, or the device stalled: cut it off
+            drain = False
+            raise
+        finally:
+            await _finish_in_thread(lambda: self.close_blocking(drain))
+
 
 def static_player(output_device: str | int | None = None, sd: Any = None) -> Callable[[], Awaitable[None]]:
     """Dead-channel static on the --output-device, for --require-ai-core without --voice (no mic, PTT or API)."""
@@ -479,6 +713,8 @@ class Transcriber(Protocol):
 
 
 class Speaker(Protocol):
+    """Speech for the replies. A speaker may also have `stream(text)`, an async iterator of audio chunks; the call
+    then plays each chunk as it arrives instead of waiting for synthesize()."""
     rate: int
 
     async def synthesize(self, text: str) -> np.ndarray: ...
@@ -504,13 +740,27 @@ class OpenAISpeaker:
                  instructions: str = VOICE_INSTRUCTIONS):
         self.client, self.model, self.voice, self.instructions = client, model, voice, instructions
 
-    async def synthesize(self, text: str) -> np.ndarray:
+    def _params(self, text: str) -> dict[str, Any]:
         params: dict[str, Any] = {"model": self.model, "voice": self.voice, "input": text, "response_format": "pcm"}
         if self.instructions and not self.model.startswith("tts-1"):  # the older tts-1 models take no acting notes
             params["instructions"] = self.instructions
-        response = await self.client.audio.speech.create(**params)
+        return params
+
+    async def synthesize(self, text: str) -> np.ndarray:
+        response = await self.client.audio.speech.create(**self._params(text))
         data = response.content if hasattr(response, "content") else await response.aread()
         return pcm16_to_float(data)
+
+    async def stream(self, text: str) -> AsyncIterator[np.ndarray]:
+        """The reply's audio in pieces as OpenAI generates it, so playback starts on the first one."""
+        carry = b""  # an odd byte left over: half a 16-bit sample
+        async with self.client.audio.speech.with_streaming_response.create(**self._params(text)) as response:
+            async for data in response.iter_bytes(STREAM_CHUNK_BYTES):
+                data = carry + data
+                cut = len(data) - len(data) % 2
+                carry = data[cut:]
+                if cut:
+                    yield pcm16_to_float(data[:cut])
 
 
 class ElevenLabsSpeaker:
@@ -555,17 +805,21 @@ class VoiceCall:
 
     def __init__(self, runner: Runner, ptt: PushToTalk, recorder: Recorder, player: Player,
                  stt: Transcriber, tts: Speaker, banner: CommsBanner | None = None, radio_effect: bool = True,
-                 log: Callable[[str], None] = print, min_seconds: float = MIN_CLIP_SECONDS):
+                 log: Callable[[str], None] = print, min_seconds: float = MIN_CLIP_SECONDS,
+                 echo_chat: bool = False):
         self.runner, self.ptt, self.recorder, self.player = runner, ptt, recorder, player
         self.stt, self.tts = stt, tts
         self.banner = banner or CommsBanner(runner.bridge)
         self.radio_effect, self.log, self.min_seconds = radio_effect, log, min_seconds
+        # --voice-echo-chat: spoken replies and voice errors also go to the in-game chat. Off: voice and HUD only.
+        self.echo_chat = echo_chat
 
     def describe(self) -> str:
         stt = getattr(self.stt, "model", "?")
         tts = f"{getattr(self.tts, 'model', '?')}/{getattr(self.tts, 'voice', '?')}"
         fx = "radio FX" if self.radio_effect else "no radio FX"
-        return f"speech-to-text {stt}, voice {tts}, {fx}"
+        chat = "replies also in chat" if self.echo_chat else "no chat echo"
+        return f"speech-to-text {stt}, voice {tts}, {fx}, {chat}"
 
     async def play_static(self) -> None:
         await self.player.play(dead_channel_static(TTS_RATE), TTS_RATE)
@@ -582,8 +836,7 @@ class VoiceCall:
                     self.log(f"! Voice: couldn't reach the game: {e}")
                 except Exception as e:  # a bad clip or a TTS hiccup must not end the call loop
                     self.log(f"! Voice: {e}")
-                    await self.banner.clear()
-                    await self._post(await self.voice_event(), "[Voice error: check the terminal]")
+                    await self._failed(None, "[Voice error: check the terminal]")
         finally:
             self.ptt.stop()
             self.recorder.close()
@@ -631,7 +884,10 @@ class VoiceCall:
             if not release.done():
                 release.cancel()
                 await asyncio.gather(release, return_exceptions=True)
-        if len(samples) < self.recorder.rate * self.min_seconds:
+        if len(samples) >= self.recorder.rate * self.min_seconds:
+            # Leading and trailing silence only slow the upload and the transcription down.
+            samples = trim_silence(samples, self.recorder.rate)
+        if len(samples) < self.recorder.rate * self.min_seconds:  # a stray tap, or nothing said
             await self.banner.clear()
             return
         await self.converse(samples, self.recorder.rate)
@@ -663,8 +919,7 @@ class VoiceCall:
             text = await self.stt.transcribe(wav_bytes(samples, rate))
         except Exception as e:  # bad key, no quota, network: say so in game, details (not the key) in the terminal
             self.log(f"! Voice: couldn't transcribe: {e}")
-            await self.banner.clear()
-            await self._post(await self.voice_event(), "[Voice: couldn't transcribe, check the terminal]")
+            await self._failed(None, "[Voice: couldn't transcribe, check the terminal]")
             return
         if not text:
             self.log("(voice: heard nothing)")
@@ -685,26 +940,44 @@ class VoiceCall:
             return
         except Exception as e:
             self.log(f"! {e}")
-            await self.banner.clear()
-            await self._post(event, f"I couldn't answer that: {e}")
+            await self._failed(event, f"I couldn't answer that: {e}")
             return
         reply = spoken_text(turn.reply) or turn.reply.strip()
         if not reply or reply.strip(" .").upper() == SILENT:
             await self.banner.clear()
             return
         self.log(f"< {reply}")
-        await self._post(event, reply)
-        await self.speak(reply)
+        if not self.echo_chat:
+            await self.speak(reply)
+            return
+        # The transcript goes to chat alongside the audio, not ahead of it.
+        post = asyncio.ensure_future(self._post(event, reply))
+        try:
+            await self.speak(reply)
+        finally:
+            await post
 
     async def _post(self, event: dict[str, Any], text: str) -> None:
-        """The reply also goes to chat, to read back later."""
+        """With --voice-echo-chat, the text also goes to chat, to read back later."""
+        if not self.echo_chat:
+            return
         try:
             await self.runner.reply(event, text)
         except BridgeError:
             pass
 
+    async def _failed(self, event: dict[str, Any] | None, text: str) -> None:
+        """A voice turn that went wrong: a short red banner (the details are in the terminal), and the notice in
+        chat with --voice-echo-chat."""
+        await self.banner.show("error")
+        if self.echo_chat:
+            await self._post(event or await self.voice_event(), text)
+
     async def speak(self, text: str) -> None:
         try:
+            if getattr(self.tts, "stream", None) is not None and getattr(self.player, "open_stream", None) is not None:
+                await self._speak_streamed(text)
+                return
             audio = await self.tts.synthesize(text)
             if self.radio_effect:
                 audio = radio_fx(audio, self.tts.rate)
@@ -712,6 +985,49 @@ class VoiceCall:
             await self.player.play(audio, self.tts.rate)
         finally:
             await self.banner.clear()
+
+    async def _speak_streamed(self, text: str) -> None:
+        """Plays the reply while it's still being generated: each TTS chunk goes through the (stateful) radio FX
+        and straight to the output stream, which opens while the request is in flight."""
+        rate = self.tts.rate
+        fx = RadioFX(rate) if self.radio_effect else None
+        # The device opens while the request is in flight. Shielded: a cancellation mustn't lose a stream that
+        # opened anyway, so cleanup always gets it to close.
+        opening = asyncio.ensure_future(asyncio.to_thread(self.player.open_stream, rate))
+        out: PlaybackStream | None = None
+        banner: asyncio.Future[None] | None = None
+        drained = False
+        try:
+            async with contextlib.aclosing(self.tts.stream(text)) as chunks:  # ends the HTTP stream on errors
+                async for chunk in chunks:
+                    if out is None:
+                        out = await asyncio.shield(opening)
+                        # The HUD update runs alongside: a slow game mustn't hold back the first audio.
+                        banner = asyncio.ensure_future(self.banner.show("transmitting"))
+                        if fx is not None:
+                            await out.write(fx.start())
+                    await out.write(fx.process(chunk) if fx is not None else chunk)
+            if out is not None and fx is not None:
+                await out.write(fx.finish())
+            drained = True
+        finally:
+            cancelled = False  # a cancellation (shutdown) that arrived while waiting for the device to open
+            if out is None:  # no audio came, it failed first, or we were cancelled: close the device once open
+                while not opening.done():
+                    try:
+                        await asyncio.wait({opening})
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if not opening.cancelled() and opening.exception() is None:
+                    out = opening.result()
+            try:
+                if out is not None:
+                    await out.close(drain=drained and not cancelled)
+            finally:
+                if banner is not None:  # finish the show before speak() clears the banner
+                    await asyncio.gather(banner, return_exceptions=True)
+                if cancelled:  # the stream is closed: now let the shutdown through
+                    raise asyncio.CancelledError
 
 
 def build_call(args: argparse.Namespace, runner: Runner, banner: CommsBanner,
@@ -740,7 +1056,7 @@ def build_call(args: argparse.Namespace, runner: Runner, banner: CommsBanner,
             raise VoiceSetupError("--tts-provider elevenlabs needs ELEVENLABS_API_KEY set in the environment.")
         tts = ElevenLabsSpeaker(eleven, model, voice)
     else:
-        tts = OpenAISpeaker(openai_client, model, voice)
+        tts = OpenAISpeaker(openai_client, model, voice, args.tts_instructions or VOICE_INSTRUCTIONS)
     stt = OpenAITranscriber(openai_client, args.stt_model)
     return VoiceCall(runner, ptt, Recorder(mic, sd), Player(out, sd), stt, tts, banner,
-                     radio_effect=args.radio_fx, log=log)
+                     radio_effect=args.radio_fx, log=log, echo_chat=args.voice_echo_chat)

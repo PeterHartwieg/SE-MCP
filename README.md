@@ -234,7 +234,9 @@ Options:
 
 ### Voice calls
 
-With `--voice` you talk to the AI over a push-to-talk radio. Hold the key, speak, let go: OpenAI transcribes the clip, the transcript goes into the **same** conversation as `/ai` chat (same session, same game tools), and the reply is spoken back in a calm, dryly witty British shipboard-AI voice through a radio filter. The reply also appears in chat. `--voice` turns on `--radio` replies; the model, effort and session settings stay as above.
+With `--voice` you talk to the AI over a push-to-talk radio. Hold the key, speak, let go: OpenAI transcribes the clip, the transcript goes into the **same** conversation as `/ai` chat (same session, same game tools), and the reply is spoken back by a lively, dryly witty shipboard AI (OpenAI's `ash` voice) through a robotic radio filter. Voice replies stay on the radio: they aren't posted in the chat box unless you pass `--voice-echo-chat`. Typed `/ai` chat and the Comms tab still answer in writing. `--voice` turns on `--radio` replies; the model, effort and session settings stay as above.
+
+To get the reply going sooner, silence at the start and end of your clip is trimmed before it's uploaded for transcription (a hold with nothing said is ignored like a tap). Voice turns tell the AI to answer greetings and banter in one short sentence without calling game tools. OpenAI speech is streamed: playback starts on the first chunk of audio while the rest is still being generated. ElevenLabs replies play once the whole clip has arrived.
 
 1. **Get an OpenAI API key** at [platform.openai.com](https://platform.openai.com/api-keys) and set it in the terminal you start the runner from. Keep it out of files in this repo.
    ```powershell
@@ -246,7 +248,7 @@ With `--voice` you talk to the AI over a push-to-talk radio. Hold the key, speak
    uv run se-mcp-runner --voice --mic-device "Arctis Nova" --output-device "Sonar - Aux"
    ```
 
-In game, hold **V** (or your `--ptt` key) and speak. The HUD shows a banner across the top: `COMMS OPEN — SPEAK` while the key is down, `HAB AI: THINKING...` (with the tool in use) while it works, and `HAB AI: TRANSMITTING` while it talks.
+In game, hold **V** (or your `--ptt` key) and speak. The HUD shows a banner across the top: `COMMS OPEN — SPEAK` while the key is down, `HAB AI: THINKING...` (with the tool in use) while it works, and `HAB AI: TRANSMITTING` while it talks. If a voice turn fails (transcription, Claude or speech), a red `HAB AI: NO REPLY — SEE TERMINAL` banner shows for a few seconds and the runner's terminal says why.
 
 The key hook is global, so the key also reaches the game and any window you're typing in (V toggles the camera view in Space Engineers by default). Unbind it in the game's controls, or pick a free key: `--ptt f13`, `--ptt ctrl_r`, or a side mouse button with `--ptt mouse4` / `mouse5`.
 
@@ -260,9 +262,11 @@ The key hook is global, so the key also reaches the game and any window you're t
 | `--list-audio-devices` | | Print input and output devices and exit |
 | `--stt-model <name>` | `gpt-4o-mini-transcribe` | OpenAI transcription model; `whisper-1` works too |
 | `--tts-provider <name>` | `openai` | `openai` (`gpt-4o-mini-tts`) or `elevenlabs` (needs `ELEVENLABS_API_KEY`; transcription still uses OpenAI) |
-| `--tts-voice <name>` | `fable` / ElevenLabs "George" | The voice: an OpenAI voice name, or an ElevenLabs voice id |
+| `--tts-voice <name>` | `ash` / ElevenLabs "George" | The voice: an OpenAI voice name (`ash`, `fable`, `onyx`, `verse`, ...), or an ElevenLabs voice id |
+| `--tts-instructions <text>` | lively, dryly witty shipboard AI | How OpenAI's `gpt-4o-mini-tts` acts the replies (tone, pacing, accent). Replaces the built-in delivery notes; ignored by `tts-1` models and ElevenLabs |
 | `--tts-model <name>` | per provider | The speech model, e.g. `eleven_flash_v2_5` for lower latency on ElevenLabs |
-| `--no-radio-fx` | radio FX on | Play replies clean, without the 300–3400 Hz radio band-pass and squelch click |
+| `--no-radio-fx` | radio FX on | Play replies clean. The effect is a 300–3400 Hz radio band-pass with light drive and hiss, a short metallic comb resonance and a faint ring-mod shimmer for the synthetic AI sound, and squelch clicks. It runs chunk by chunk, so it doesn't delay streamed playback |
+| `--voice-echo-chat` | off | Also post spoken replies (and voice error notices) in the in-game chat, as subtitles or a written transcript |
 
 OpenAI bills transcription and speech per use on your API account; this is separate from the Claude plan that does the thinking.
 
