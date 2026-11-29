@@ -234,6 +234,8 @@ class Worker:
     finished: float | None = None
     steer: list[str] = field(default_factory=list)
     answer: asyncio.Future[str] | None = None
+    cleaning: bool = False  # the job ended; its process, ship and locks are being cleaned up
+    body: asyncio.Task[None] | None = None  # the job itself, inside `task` (which also cleans up)
     task: asyncio.Task[None] | None = None
     brain: Any = None
 
@@ -406,10 +408,15 @@ class WorkerPool:
                 grids.append(str(found.get("name") or found["id"]))
                 labels[lock_key("grid", str(found["id"]))] = grids[-1]
         for block in blocks:
-            labels[lock_key("block", block)] = block
+            # Block names repeat across ships ("Programmable Block"): the id is the lock when the game knows it,
+            # else the name, scoped to the grid it was named with.
             found = await self._resolve(resolve.block(self.bridge, block, grids[0] if grids else None))
             if found and found.get("id"):
                 labels[lock_key("block", str(found["id"]))] = block
+            else:
+                labels[lock_key("block", f"{grids[0]}/{block}" if grids else block)] = block
+        if self.closed:  # the runner began stopping while the lookups awaited the game
+            return "The runner is shutting down; no new jobs."
         keys = set(labels)
         # Lookups awaited the game: check the locks now, then take them without awaiting in between.
         clash = self.locks.conflict(keys, access)
@@ -485,8 +492,6 @@ class WorkerPool:
         if not w.active:
             return f"{w.name} already {w.status}."
         await self._stop_worker(w)
-        self._post(w, "cancelled")
-        self.log(f"- Worker {w.id} cancelled")
         return f"Cancelled {w.name}."
 
     # ------------------------------------------------------------------ a worker's tools
@@ -540,40 +545,52 @@ class WorkerPool:
                 "Finish with the STATUS / RADIO / RESULT footer.")
 
     async def _run(self, w: Worker) -> None:
-        def using(tool: str) -> None:
-            w.tool = tool
-
-        text = self.brief(w)
+        """The whole life of a job, cleanup included: however it ends (done, failed, cancelled, runner stopping),
+        the Claude process is stopped, then a write pilot's ship, and only then are its locks released. Cancelling
+        cancels only the job's body (a task of its own), so this always gets to the cleanup."""
+        if w.status != "cancelled":  # cancelled before it even started
+            w.body = asyncio.create_task(self._work(w), name=f"worker {w.id} job")
+            await asyncio.wait({w.body})
+            if w.body.cancelled() or isinstance(w.body.exception(), WorkerGone):
+                w.status, w.question = "cancelled", None
+            elif w.body.exception() is not None:  # Claude crashed or wouldn't start
+                e = w.body.exception()
+                w.status, w.error = "failed", str(e) or type(e).__name__
+        w.cleaning = True
         try:
-            while True:
-                turn = await w.brain.ask(text, progress=using)
-                while w.steer:  # steered mid-job: one more turn per message before the job counts as done
-                    turn = await w.brain.ask(steer_text(w.steer.pop(0)), progress=using)
-                w.report = parse_report(turn.reply)
-                if w.report.status != "blocked":
-                    break
-                # Stuck on a decision: like request_input, wait for Martin's answer, then carry on.
-                answer = await self._wait_for_answer(w, w.report.radio or w.report.result)
-                text = steer_text(answer)
-            w.status = w.report.status
-        except asyncio.CancelledError:
-            raise
-        except WorkerGone:
-            return
-        except Exception as e:  # Claude crashed or wouldn't start
-            w.status, w.error = "failed", str(e) or type(e).__name__
+            await self._close(w)
+            if w.status in ("failed", "cancelled") and self._stops_motion(w):
+                await stop_motion(self.bridge, w.grid_ids, self.log)
         finally:
-            if w.finished is None:
-                w.finished = self.clock()
-                await self._close(w)
-        if w.status == "failed" and ROLES[w.role].stops_motion:
-            await stop_motion(self.bridge, w.grid_ids, self.log)
+            w.finished = self.clock()
+            self.locks.release(w.id)
         self.log(f"* Worker {w.id} {w.status}" + (f": {w.error}" if w.error else ""))
         self._post(w, w.status)
         self._prune()
 
+    @staticmethod
+    def _stops_motion(w: Worker) -> bool:
+        """Only a pilot with write access may touch the ship on the way out; a read-only one never changes it."""
+        return ROLES[w.role].stops_motion and w.access == "write"
+
+    async def _work(self, w: Worker) -> None:
+        def using(tool: str) -> None:
+            w.tool = tool
+
+        text = self.brief(w)
+        while True:
+            turn = await w.brain.ask(text, progress=using)
+            while w.steer:  # steered mid-job: one more turn per message before the job counts as done
+                turn = await w.brain.ask(steer_text(w.steer.pop(0)), progress=using)
+            w.report = parse_report(turn.reply)
+            if w.report.status != "blocked":
+                break
+            # Stuck on a decision: like request_input, wait for Martin's answer, then carry on.
+            answer = await self._wait_for_answer(w, w.report.radio or w.report.result)
+            text = steer_text(answer)
+        w.status = w.report.status
+
     async def _close(self, w: Worker) -> None:
-        self.locks.release(w.id)
         close = getattr(w.brain, "close", None)
         if close is not None:
             try:
@@ -582,19 +599,15 @@ class WorkerPool:
                 self.log(f"! Worker {w.id}: couldn't stop its Claude process: {e}")
 
     async def _stop_worker(self, w: Worker) -> None:
-        """Cancel: kill the Claude process, release the locks, and stop a pilot's ship."""
-        w.status, w.question = "cancelled", None
+        """Cancel a job and wait until its cleanup (process, ship, locks) is done."""
+        if w.status in ("running", "blocked"):
+            w.status, w.question = "cancelled", None
         if w.answer is not None and not w.answer.done():
             w.answer.set_exception(WorkerGone())
-        task = w.task
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        if w.finished is None:
-            w.finished = self.clock()
-            await self._close(w)
-        if ROLES[w.role].stops_motion:
-            await stop_motion(self.bridge, w.grid_ids, self.log)
+        if w.body is not None and not w.body.done():
+            w.body.cancel()
+        if w.task is not None and w.task is not asyncio.current_task():
+            await asyncio.gather(w.task, return_exceptions=True)
 
     def _prune(self) -> None:
         done = [w for w in self.workers.values() if not w.active]
@@ -638,8 +651,9 @@ class WorkerPool:
     async def shutdown(self) -> None:
         """Runner exit: kill every worker's Claude process, stop pilots' ships, drop what's still to announce."""
         self.closed = True
-        active = [w for w in self.workers.values() if w.active]
-        await asyncio.gather(*(self._stop_worker(w) for w in active), return_exceptions=True)
+        # Every job still alive, including ones already cancelling or cleaning up after a failure.
+        alive = [w for w in self.workers.values() if w.task is not None and not w.task.done()]
+        await asyncio.gather(*(self._stop_worker(w) for w in alive), return_exceptions=True)
         self.callbacks.clear()
         if self._server is not None:
             self._server.close()
@@ -667,7 +681,7 @@ def _short(text: str, n: int) -> str:
 
 async def stop_motion(bridge: Bridge | Any, grid_ids: list[str], log: Callable[[str], None] = print) -> None:
     """Best effort, for pilots: autopilot off on every Remote Control, and every thrust and gyro override released,
-    on each grid. The ship's dampeners then bring it to a stop."""
+    and the dampeners on, on each grid, so the ship comes to a stop."""
     for grid_id in grid_ids:
         try:
             listing = await bridge.call("blocks.list", {"gridId": grid_id, "type": "RemoteControl", "limit": 50})
@@ -676,7 +690,8 @@ async def stop_motion(bridge: Bridge | Any, grid_ids: list[str], log: Callable[[
         except BridgeError as e:
             log(f"! Couldn't stop the autopilot on {grid_id}: {e}")
         try:
-            await bridge.call("flight.set", {"gridId": grid_id, "release": True})
+            # Dampeners back on, like the docking controller's own stop: it turns them off to manoeuvre.
+            await bridge.call("flight.set", {"gridId": grid_id, "release": True, "dampeners": True})
         except BridgeError as e:
             log(f"! Couldn't release the flight overrides on {grid_id}: {e}")
 
@@ -751,34 +766,53 @@ class Announcer:
         return {"type": "worker", "source": "voice" if self.call is not None else "chat", "context": context,
                 "data": {}}
 
+    async def _link_ok(self) -> bool:
+        gate = self.runner.gate
+        if gate is None:
+            return True
+        try:
+            return (await gate.check()).ok
+        except Exception:
+            return False
+
     async def deliver(self, cb: CallbackEvent) -> None:
+        """Martin's turn for the news, then the news itself. If the link drops or someone keys the mic before the
+        first audio, the turn lock is let go and the same reply waits for the radio again (this callback stays
+        at the head of the queue: the next one isn't taken until this one is out)."""
+        event: dict[str, Any] = {}
+        reply: str | None = None
         while True:
             await self.wait_ready()
             async with self.runner.turn_lock:  # free just now, so taken without a wait
-                event = await self.event()
-                message = worker_message(event, cb, self.pool.clock() - cb.posted)
-                self.runner.log(f"* worker {cb.worker} {cb.kind}")
-                try:
-                    turn = await self.runner.think(event, message)
-                    reply = turn.reply.strip()
-                except ai_core.CommsLost as e:  # dropped while we waited: keep the news for when it's back
-                    self.runner.log(f"(worker news waits for the link: {e.link.reason})")
+                if reply is None:
+                    event = await self.event()
+                    message = worker_message(event, cb, self.pool.clock() - cb.posted)
+                    self.runner.log(f"* worker {cb.worker} {cb.kind}")
+                    try:
+                        turn = await self.runner.think(event, message)
+                        answer = turn.reply.strip()
+                    except ai_core.CommsLost as e:  # dropped while we waited: keep the news for when it's back
+                        self.runner.log(f"(worker news waits for the link: {e.link.reason})")
+                        continue
+                    except Exception as e:  # Martin couldn't answer: say the worker's own line instead
+                        self.runner.log(f"! {e}")
+                        answer = cb.radio or f"Task {cb.name} {cb.kind}."
+                    if not answer or answer.strip(" .").upper() == SILENT:
+                        self.runner.log("< (stayed quiet)")
+                        return
+                    reply = answer
+                    self.runner.log(f"< {reply}")
+                # Checked again right before anything goes out: Martin's turn and the TTS take time.
+                if not await self._link_ok():
+                    self.runner.log("(worker news waits for the link)")
                     continue
-                except Exception as e:  # Martin couldn't answer: say the worker's own line instead
-                    self.runner.log(f"! {e}")
-                    reply = cb.radio or f"Task {cb.name} {cb.kind}."
-                if not reply or reply.strip(" .").upper() == SILENT:
-                    self.runner.log("< (stayed quiet)")
-                    return
-                self.runner.log(f"< {reply}")
                 if self.call is None:
                     await self.runner.reply(event, reply)
                     return
-                # The player may have keyed the mic while Martin thought: don't talk over them.
-                while self.call.ptt.held or self.call.banner.state == "open":
-                    await asyncio.sleep(self.poll / 4)
-                await self.call.announce(event, spoken_text(reply) or reply)
-                return
+                # The radio is rechecked once more right before the first audio (and before any chat echo).
+                if await self.call.announce(event, spoken_text(reply) or reply, clear=self.call.channel_idle):
+                    return
+                self.runner.log("(worker news waits: someone's on the radio)")
 
     async def run(self) -> None:
         while True:

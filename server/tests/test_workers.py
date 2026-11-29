@@ -175,7 +175,7 @@ async def test_cancel_kills_the_worker_and_stops_a_pilots_ship():
         worker = pool.workers["pilot-1"]
         assert worker.status == "cancelled" and worker.task.done() and brains["pilot-1"].closed
         assert ("rc.stop", {"blockId": "77"}) in game.calls
-        assert ("flight.set", {"gridId": SHIP_ID, "release": True}) in game.calls
+        assert ("flight.set", {"gridId": SHIP_ID, "release": True, "dampeners": True}) in game.calls
         assert [c.kind for c in pool.callbacks] == ["cancelled"]
         assert pool.locks.held("pilot-1") == []
         assert "already cancelled" in await pool.cancel("pilot-1")
@@ -189,7 +189,7 @@ async def test_a_crashed_pilot_fails_and_its_ship_is_stopped():
         await finish(pool, "pilot-1")
         assert pool.workers["pilot-1"].status == "failed"
         assert pool.result("pilot-1")["error"] == "boom"
-        assert ("flight.set", {"gridId": SHIP_ID, "release": True}) in game.calls
+        assert ("flight.set", {"gridId": SHIP_ID, "release": True, "dampeners": True}) in game.calls
         [cb] = pool.callbacks
         assert cb.kind == "failed" and "boom" in cb.result
 
@@ -361,7 +361,7 @@ async def test_shutdown_cancels_every_running_worker_and_drops_the_news():
         assert {w.status for w in pool.workers.values()} == {"cancelled"}
         assert all(b.closed for b in brains.values())
         assert all(w.task.done() for w in pool.workers.values())
-        assert ("flight.set", {"gridId": SHIP_ID, "release": True}) in game.calls
+        assert ("flight.set", {"gridId": SHIP_ID, "release": True, "dampeners": True}) in game.calls
         assert not pool.callbacks
         assert "shutting down" in await pool.spawn("planner", "More.")
 
@@ -467,9 +467,12 @@ class FakeCall:
 
     channel_idle = VoiceCall.channel_idle
 
-    async def announce(self, event, text):
+    async def announce(self, event, text, clear=None):
         assert event["source"] == "voice" and event["type"] == "worker"
+        if clear is not None and not clear():
+            return False
         self.spoken.append(text)
+        return True
 
 
 class Gate:
@@ -616,8 +619,9 @@ async def test_voice_announce_honours_echo_chat():
                              echo_chat=echo)
             spoken: list[str] = []
 
-            async def speak(text, spoken=spoken):
+            async def speak(text, clear=None, spoken=spoken):
                 spoken.append(text)
+                return True
 
             call.speak = speak
             await call.announce({"type": "worker", "source": "voice", "context": {}}, "**Done**, Captain.")
@@ -693,3 +697,202 @@ async def test_pool_summary_names_a_single_worker():
     await pool.spawn("coder", "x", name="hangar-script")
     assert pool.summary() == "hangar-script running"
     await pool.shutdown()
+
+
+# ---------------------------------------------------------------------------------------------------- review fixes
+
+
+class Spawned(Exception):
+    pass
+
+
+async def started_with(monkeypatch, brain) -> tuple[list[str], dict]:
+    """The args and env a brain's _start() hands to the subprocess (which isn't really started)."""
+    seen: dict = {}
+
+    async def fake_exec(*args, **kwargs):
+        seen["args"], seen["env"] = list(args), kwargs["env"]
+        raise Spawned
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(Spawned):
+        await brain._start()
+    return seen["args"], seen["env"]
+
+
+async def test_martin_really_starts_with_the_crew_rules(monkeypatch, tmp_path):
+    monkeypatch.setenv("SE_MCP_RUNNER_DIR", str(tmp_path / "runner"))
+    brain = ClaudeBrain("claude", tmp_path / "m", Conversation(tmp_path / "c.json"), radio=True,
+                        crew=CrewLink("http://127.0.0.1:1", "t"))
+    args, env = await started_with(monkeypatch, brain)
+    system = args[args.index("--append-system-prompt") + 1]
+    assert "spawn_worker" in system and "# Your soul (SOUL.md)" in system
+    assert args[args.index("--allowedTools") + 1] == "mcp__space-engineers,mcp__martin-crew"
+    assert env["MCP_CONNECTION_NONBLOCKING"] == "false" and "MCP_TOOL_TIMEOUT" not in env
+    assert brain.soul_stamp is not None
+
+
+async def test_a_worker_really_starts_without_the_soul(monkeypatch, tmp_path):
+    monkeypatch.setenv("SE_MCP_RUNNER_DIR", str(tmp_path / "runner"))
+    brain = WorkerBrain("claude", tmp_path / "w", workers.worker_system_prompt("coder", "write"), "opus", "medium",
+                        CrewLink("http://127.0.0.1:1", "t", "worker"), readonly=False)
+    args, env = await started_with(monkeypatch, brain)
+    system = args[args.index("--append-system-prompt") + 1]
+    assert system == workers.worker_system_prompt("coder", "write")
+    assert "se://pb-primer" in system and "request_input" in system and "# Your soul" not in system
+    assert "spawn_worker" not in system
+    assert env["MCP_TOOL_TIMEOUT"] == workers.MCP_TOOL_TIMEOUT_MS
+
+
+class ScriptedBridge:
+    """A game with two ships, Red (1) and Blue (2), each with a block called PB. `hold` makes blocks.list wait."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.hold: asyncio.Event | None = None
+
+    async def call(self, method, params=None, **kwargs):
+        params = params or {}
+        self.calls.append((method, params))
+        if method == "grids.list":
+            return {"grids": [{"id": "1", "name": "Red"}, {"id": "2", "name": "Blue"}]}
+        if method == "player.context":
+            return {"controlled": {"gridId": "1", "gridName": "Red"}}
+        if method == "blocks.list":
+            if self.hold is not None:
+                await self.hold.wait()
+            if params.get("type") == "RemoteControl":
+                return {"blocks": [{"id": f"rc{params['gridId']}"}]}
+            return {"blocks": [{"id": f"pb{params['gridId']}", "name": "PB"}]}
+        return {}
+
+    def writes(self) -> list[str]:
+        return [m for m, _ in self.calls if m not in ("grids.list", "player.context", "blocks.list")]
+
+
+async def test_same_block_name_on_two_ships_does_not_conflict():
+    bridge = ScriptedBridge()
+    pool, _ = pool_for(bridge, make=lambda: JobBrain(hold=asyncio.Event()))
+    assert (await pool.spawn("coder", "Red PB.", lock_grids=["Red"], lock_blocks=["PB"]))["status"] == "running"
+    assert (await pool.spawn("coder", "Blue PB.", lock_grids=["Blue"], lock_blocks=["PB"]))["status"] == "running"
+    # The same block by id still conflicts (a read job, so no grid lock is in the way).
+    assert "coder-1 holds it" in await pool.spawn("auditor", "Read Red PB.", lock_blocks=["pb1"])
+    await pool.shutdown()
+
+
+async def test_shutdown_waits_for_a_failed_pilots_cleanup_and_keeps_its_locks_until_then():
+    bridge = ScriptedBridge()
+    pool, _ = pool_for(bridge, make=lambda: JobBrain(fail=RuntimeError("crash")))
+    bridge.hold = asyncio.Event()  # the stop hook's blocks.list will wait on the game
+    await pool.spawn("pilot", "Fly Red.", lock_grids=["Red"])
+    await until(lambda: pool.workers["pilot-1"].cleaning)
+    pool.brain_factory = lambda w, link: JobBrain(hold=asyncio.Event())
+    assert "pilot-1 holds it" in await pool.spawn("pilot", "Fly Red again.", lock_grids=["Red"])
+    shutdown = asyncio.create_task(pool.shutdown())
+    await asyncio.sleep(0.05)
+    assert not shutdown.done() and "flight.set" not in bridge.writes()
+    bridge.hold.set()
+    await asyncio.wait_for(shutdown, 5)
+    assert ("flight.set", {"gridId": "1", "release": True, "dampeners": True}) in bridge.calls
+    assert pool.locks.held("pilot-1") == []
+
+
+async def test_cancel_before_the_job_starts_still_cleans_up():
+    bridge = ScriptedBridge()
+    pool, brains = pool_for(bridge, make=lambda: JobBrain(hold=asyncio.Event()))
+    await pool.spawn("pilot", "Fly Red.", lock_grids=["Red"])
+    await pool.cancel("pilot-1")  # no await in between: the job's task hasn't run yet
+    assert brains["pilot-1"].asked == [] and brains["pilot-1"].closed
+    assert ("rc.stop", {"blockId": "rc1"}) in bridge.calls and pool.locks.held("pilot-1") == []
+    assert [c.kind for c in pool.callbacks] == ["cancelled"]
+
+
+async def test_a_read_only_pilot_never_touches_the_ship():
+    bridge = ScriptedBridge()
+    pool, _ = pool_for(bridge, make=lambda: JobBrain(hold=asyncio.Event()))
+    await pool.spawn("pilot", "Just look at Red's flight setup.", lock_grids=["Red"], access="read")
+    await pool.cancel("pilot-1")
+    pool.brain_factory = lambda w, link: JobBrain(fail=RuntimeError("crash"))
+    await pool.spawn("pilot", "Look again.", lock_grids=["Red"], access="read")
+    await finish(pool, "pilot-2")
+    assert pool.workers["pilot-2"].status == "failed"
+    await pool.shutdown()
+    assert bridge.writes() == []
+
+
+async def test_news_waits_when_the_link_drops_during_martins_turn():
+    async with FakeGame(handlers()) as game:
+        link = Gate(ok=True)
+
+        class DropsLink(FakeBrain):
+            async def ask(self, text, progress=None):
+                link.ok = False  # the player flies out of range while Martin words it
+                return await super().ask(text, progress)
+
+        brain = DropsLink("Hangar script's in, Captain.")
+        runner = Runner(Bridge(port=game.port, token=TOKEN), brain, log=lambda _: None, soul=lambda: "Name: Martin\n")
+        runner.gate = link.gate(runner.bridge)
+        pool = await completed_pool(runner.bridge)
+        task = asyncio.create_task(Announcer(runner, pool, poll=0.01).run())
+        try:
+            await until(lambda: brain.asked)
+            checks = link.checks
+            await until(lambda: link.checks >= checks + 3)
+            assert chats(game) == [] and not runner.turn_lock.locked()  # waiting, without holding the turn
+            link.ok = True
+            await until(lambda: chats(game))
+        finally:
+            task.cancel()
+    assert len(brain.asked) == 1 and chats(game) == [("Martin", "Hangar script's in, Captain.")]
+
+
+async def test_news_keyed_over_during_speech_setup_waits_and_is_said_once():
+    async with FakeGame(handlers()) as game:
+        runner, brain = martin(game)
+        call = FakeCall(runner)
+        original = call.announce
+        tries: list[int] = []
+
+        async def announce(event, text, clear=None):
+            tries.append(1)
+            if len(tries) == 1:
+                call.ptt.held = True  # keyed while the TTS was being prepared
+            return await original(event, text, clear)
+
+        call.announce = announce
+        pool = await completed_pool(runner.bridge)
+        task = asyncio.create_task(Announcer(runner, pool, call, poll=0.01).run())
+        try:
+            await until(lambda: tries)
+            await asyncio.sleep(0.05)
+            assert call.spoken == [] and not runner.turn_lock.locked()
+            call.ptt.held = False
+            await until(lambda: call.spoken)
+        finally:
+            task.cancel()
+    assert call.spoken == ["Hangar script's in, Captain."] and len(brain.asked) == 1
+
+
+async def test_speech_aborted_before_the_first_audio_plays_and_posts_nothing():
+    import numpy as np
+
+    async with FakeGame(handlers()) as game:
+        runner, _ = martin(game)
+        played: list[int] = []
+        ptt = SimpleNamespace(held=False)
+        banner = CommsBanner(runner.bridge)
+
+        async def synthesize(text):
+            ptt.held = True  # the player keys the mic while the speech is generated
+            banner.state = "open"
+            return np.zeros(100, dtype=np.float32)
+
+        async def play(audio, rate):
+            played.append(1)
+
+        call = VoiceCall(runner, ptt, None, SimpleNamespace(play=play), None,
+                         SimpleNamespace(synthesize=synthesize, rate=24000), banner, echo_chat=True)
+        spoke = await call.announce({"type": "worker", "source": "voice", "context": {}}, "Done.",
+                                    clear=call.channel_idle)
+        assert spoke is False and played == [] and banner.state == "open"  # COMMS OPEN stays up
+    assert chats(game) == []

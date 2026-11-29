@@ -955,12 +955,17 @@ class VoiceCall:
         The lost-comms and error banners only fade out (they're never cleared), so they count as idle."""
         return not self.ptt.held and self.banner.state in (None, *CommsBanner.FADING)
 
-    async def announce(self, event: dict[str, Any], text: str) -> None:
+    async def announce(self, event: dict[str, Any], text: str, clear: Callable[[], bool] | None = None) -> bool:
         """A message the AI starts itself (a worker's callback): spoken like a reply, with the chat echo only when
-        --voice-echo-chat is on."""
+        --voice-echo-chat is on. `clear` is asked again right before the first audio: if someone keyed the mic
+        while the speech was being prepared, nothing plays or posts and this returns False, to try again later."""
         reply = spoken_text(text) or text.strip()
-        if reply:
-            await self.deliver(event, reply)
+        if not reply:
+            return True
+        if not await self.speak(reply, clear):
+            return False
+        await self._post(event, reply)  # after the audio: the check above must come before any chat echo
+        return True
 
     async def deliver(self, event: dict[str, Any], reply: str) -> None:
         """Speaks a reply; with --voice-echo-chat, also posts it in chat."""
@@ -990,20 +995,28 @@ class VoiceCall:
         if self.echo_chat:
             await self._post(event or await self.voice_event(), text)
 
-    async def speak(self, text: str) -> None:
+    async def speak(self, text: str, clear: Callable[[], bool] | None = None) -> bool:
+        """Speaks `text`. With `clear` (proactive messages), it's checked right before the first audio; when it
+        says the channel is taken, nothing plays, the banner is left alone and this returns False."""
+        spoke = True
         try:
             if getattr(self.tts, "stream", None) is not None and getattr(self.player, "open_stream", None) is not None:
-                await self._speak_streamed(text)
-                return
+                spoke = await self._speak_streamed(text, clear)
+                return spoke
             audio = await self.tts.synthesize(text)
             if self.radio_effect:
                 audio = radio_fx(audio, self.tts.rate)
+            if clear is not None and not clear():
+                spoke = False
+                return False
             await self.banner.show("transmitting")
             await self.player.play(audio, self.tts.rate)
+            return True
         finally:
-            await self.banner.clear()
+            if spoke:  # an aborted announcement mustn't clear the player's COMMS OPEN banner
+                await self.banner.clear()
 
-    async def _speak_streamed(self, text: str) -> None:
+    async def _speak_streamed(self, text: str, clear: Callable[[], bool] | None = None) -> bool:
         """Plays the reply while it's still being generated: each TTS chunk goes through the (stateful) radio FX
         and straight to the output stream, which opens while the request is in flight."""
         rate = self.tts.rate
@@ -1018,6 +1031,8 @@ class VoiceCall:
             async with contextlib.aclosing(self.tts.stream(text)) as chunks:  # ends the HTTP stream on errors
                 async for chunk in chunks:
                     if out is None:
+                        if clear is not None and not clear():  # the radio got busy: play nothing
+                            return False
                         out = await asyncio.shield(opening)
                         # The HUD update runs alongside: a slow game mustn't hold back the first audio.
                         banner = asyncio.ensure_future(self.banner.show("transmitting"))
@@ -1027,6 +1042,7 @@ class VoiceCall:
             if out is not None and fx is not None:
                 await out.write(fx.finish())
             drained = True
+            return True
         finally:
             cancelled = False  # a cancellation (shutdown) that arrived while waiting for the device to open
             if out is None:  # no audio came, it failed first, or we were cancelled: close the device once open

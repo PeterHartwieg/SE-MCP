@@ -662,13 +662,10 @@ class ClaudeBrain:
         return args
 
     async def _start(self) -> asyncio.subprocess.Process:
-        soul = companion.read_soul()
-        self.soul_stamp = companion.soul_path().stat().st_mtime
         self.code_stamp = code_stamp()
-        system = f"{companion_rules(self.radio)}\n\n# Your soul (SOUL.md)\n\n{soul}"
+        system = self.system_prompt()  # Martin's also stamps the soul; a worker's has none
         args = self.cli_args(self.conversation.current(), system)
-        # Headless turns otherwise start before the MCP server connects, with no game tools at all.
-        env = {**os.environ, "MCP_CONNECTION_NONBLOCKING": "false"}
+        env = self.environment()
         # A file rather than a pipe, so a chatty stderr nobody reads can't stall the process.
         with open(self.directory / "claude-stderr.log", "wb") as stderr:
             self.process = await asyncio.create_subprocess_exec(
