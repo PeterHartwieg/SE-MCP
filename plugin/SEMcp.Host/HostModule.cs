@@ -16,6 +16,10 @@ namespace SEMcp.Host
     public sealed class HostModule : IHostModule
     {
         private const double FrameBudgetMs = 2;
+        // A client request still waiting for the game thread after this long is refused instead of run: its caller
+        // gave up long ago, and the runner's lock check (workers.py WRITE_RESERVATION_SECONDS, 30 s) counts on a
+        // write it approved either running by then or never.
+        private const double StaleRequestSeconds = 25;
 
         private ILoaderContext loader;
         private Config config;
@@ -112,9 +116,31 @@ namespace SEMcp.Host
 
         public void Stop()
         {
-            // Game thread. No client request runs from here on: the ones still queued are refused when the queue
-            // drains below, and only then is every flight override released (the dead-man), so none can land after.
-            dispatcher?.StopAccepting();
+            // Game thread. No client request runs from here on (the ones still queued are refused when the queue
+            // drains below), so the flight dead-man release can go first, before any teardown that might throw.
+            try
+            {
+                dispatcher?.StopAccepting();
+                dispatcher?.ReleaseAllFlight();
+            }
+            catch (Exception e)
+            {
+                Log($"Flight release failed: {e.Message}");
+            }
+            try
+            {
+                StopRest();
+            }
+            finally
+            {
+                // Again, whatever the teardown did: anything that still got through is released too.
+                dispatcher?.ReleaseAllFlight();
+            }
+            Log("Host stopped");
+        }
+
+        private void StopRest()
+        {
             server?.Stop();
             chat?.Stop();
             chat = null;
@@ -130,8 +156,6 @@ namespace SEMcp.Host
             capture = null;
             AppDomain.CurrentDomain.AssemblyResolve -= ResolveLoaded;
             queue?.Close();
-            dispatcher?.ReleaseAllFlight();
-            Log("Host stopped");
         }
 
         // Background thread. Host-level methods are answered here; everything else runs on the game thread.
@@ -163,7 +187,13 @@ namespace SEMcp.Host
                     return Task.FromResult(events.Recent(parameters));
             }
 
-            return queue.Run(() => Rpc.ToNode(dispatcher.Dispatch(method, parameters, client)));
+            var waiting = System.Diagnostics.Stopwatch.StartNew();
+            return queue.Run(() =>
+            {
+                if (waiting.Elapsed.TotalSeconds > StaleRequestSeconds)
+                    throw new RpcException(ErrorKind.Timeout, $"'{method}' waited over {StaleRequestSeconds:0} s for the game and wasn't run");
+                return Rpc.ToNode(dispatcher.Dispatch(method, parameters, client));
+            });
         }
 
         // Harmony (0Harmony) is loaded by Pulsar, not from the game folder, so point our references at that copy.

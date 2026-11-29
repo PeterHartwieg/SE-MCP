@@ -11,6 +11,7 @@ is started directly. Elsewhere `claude` on PATH is started as is.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import shutil
@@ -178,6 +179,14 @@ class ProcessJob:
             kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
             kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
             kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+            kernel32.Thread32First.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+            kernel32.Thread32Next.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+            kernel32.OpenThread.restype = wintypes.HANDLE
+            kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.ResumeThread.restype = wintypes.DWORD
+            kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
 
             class Basic(ctypes.Structure):
                 _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -214,12 +223,80 @@ class ProcessJob:
         finally:
             self._kernel32.CloseHandle(process)
 
+    def resume(self, pid: int) -> bool | None:
+        """Resumes a process started suspended (CREATE_SUSPENDED): True when its threads run, None when there's
+        no such process (nothing to resume), False when it exists but couldn't be resumed."""
+        import ctypes
+        from ctypes import wintypes
+
+        k = self._kernel32
+        probe = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not probe:
+            return None
+        k.CloseHandle(probe)
+
+        class ThreadEntry(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ThreadID", wintypes.DWORD),
+                        ("th32OwnerProcessID", wintypes.DWORD), ("tpBasePri", wintypes.LONG),
+                        ("tpDeltaPri", wintypes.LONG), ("dwFlags", wintypes.DWORD)]
+
+        snapshot = k.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+            return False
+        resumed = 0
+        try:
+            entry = ThreadEntry()
+            entry.dwSize = ctypes.sizeof(entry)
+            ok = k.Thread32First(snapshot, ctypes.byref(entry))
+            while ok:
+                if entry.th32OwnerProcessID == pid:
+                    thread = k.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                    if thread:
+                        try:
+                            if k.ResumeThread(thread) != 0xFFFFFFFF:
+                                resumed += 1
+                        finally:
+                            k.CloseHandle(thread)
+                ok = k.Thread32Next(snapshot, ctypes.byref(entry))
+        finally:
+            k.CloseHandle(snapshot)
+        return resumed > 0
+
     def close(self) -> None:
         """Ends every process still in the job, then closes it."""
         if self.handle:
             handle, self.handle = self.handle, 0
             self._kernel32.TerminateJobObject(handle, 1)
             self._kernel32.CloseHandle(handle)
+
+
+CREATE_SUSPENDED = 0x00000004
+
+
+async def start_process(*args: str, **kwargs: Any) -> tuple[asyncio.subprocess.Process, ProcessJob | None]:
+    """Starts claude (asyncio.create_subprocess_exec arguments) owned by a kill-on-close job from its first
+    instruction on Windows: created suspended, put in the job, then resumed, so nothing it starts can escape the
+    job. Elsewhere, or if Windows gives no job, a plain start and no job (the caller falls back to kill_tree)."""
+    job = ProcessJob.create()
+    if job is None:
+        return await asyncio.create_subprocess_exec(*args, **kwargs), None
+    try:
+        flags = kwargs.pop("creationflags", 0) | CREATE_SUSPENDED
+        process = await asyncio.create_subprocess_exec(*args, creationflags=flags, **kwargs)
+    except BaseException:
+        job.close()
+        raise
+    assigned = job.assign(process.pid)
+    resumed = job.resume(process.pid)
+    if resumed is False:  # it would hang suspended forever: end it rather than wait on it
+        job.close()
+        with contextlib.suppress(ProcessLookupError, OSError):
+            process.kill()
+        raise RuntimeError("couldn't resume the claude process after putting it in its job")
+    if not assigned:
+        job.close()
+        job = None
+    return process, job
 
 
 # ---------------------------------------------------------------------------------------------------- checks

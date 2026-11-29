@@ -97,6 +97,10 @@ class ReadonlyBridge:
         return getattr(self.inner, name)
 
 
+# Bridge errors after which a sent write may still run in the game (it's queued, or the reply was lost).
+UNSETTLED_KINDS = frozenset({"timeout", "disconnected"})
+
+
 class CrewGuardBridge:
     """Wraps a Bridge for a session the runner started (Martin or a worker, see workers.py): before each game
     write, the runner's worker pool is asked whether it touches a grid or block another session holds a write
@@ -133,12 +137,24 @@ class CrewGuardBridge:
                                         f"runner ({e}).") from None
         if not verdict.get("ok"):
             raise BridgeError("locked", str(verdict.get("reason") or f"'{method}' refused by a write lock."))
+        reservation = verdict.get("reservation")
         try:
-            return await self.inner.call(method, params, **kwargs)
-        finally:
-            if verdict.get("reservation"):
-                with contextlib.suppress(Exception):  # it expires on its own if the runner can't be told
-                    await self._post("write_done", {"reservation": verdict["reservation"]})
+            result = await self.inner.call(method, params, **kwargs)
+        except BridgeError as e:
+            # The game answered (a refusal): it won't run. A timeout or a dropped connection says nothing about
+            # whether it still will, so the reservation is kept until it expires, by when the plugin refuses the
+            # request as stale if it hasn't run yet.
+            if e.kind not in UNSETTLED_KINDS:
+                await self._write_done(reservation)
+            raise
+        # Cancelled while waiting: likewise unknown, kept (the CancelledError just propagates).
+        await self._write_done(reservation)
+        return result
+
+    async def _write_done(self, reservation: Any) -> None:
+        if reservation:
+            with contextlib.suppress(Exception):  # it expires on its own if the runner can't be told
+                await self._post("write_done", {"reservation": reservation})
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)

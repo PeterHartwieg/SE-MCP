@@ -10,6 +10,9 @@ GRID_KEYS = ("gridId",)
 BLOCK_LIST_KEYS = ("blockIds",)
 # flight.set: {thruster id: fraction}, {gyro id: [pitch, yaw, roll]}.
 BLOCK_MAP_KEYS = ("thrusters", "gyros")
+# Writes that, given a `gridId`, act on blocks all over that ship (flight.set: every thruster, gyro and ship
+# controller; dock.gear: every landing gear), so they touch every locked block on it.
+WHOLE_GRID_METHODS = frozenset({"flight.set", "dock.gear"})
 
 
 def _id(value: Any) -> str | None:

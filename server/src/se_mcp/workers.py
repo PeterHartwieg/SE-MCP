@@ -146,6 +146,14 @@ class LockConflict(Exception):
     pass
 
 
+class TargetsUnknown(Exception):
+    """check_write couldn't look up what a write touches (the game didn't answer)."""
+
+
+# Bridge errors that mean the game looked and the target isn't there or isn't usable: a write on it fails too.
+GONE_KINDS = frozenset({"not_found", "access_denied", "no_session", "out_of_range", "invalid_params"})
+
+
 class TargetLocks:
     """Who holds which grid and block. A write lock is exclusive; read locks share with each other."""
 
@@ -182,6 +190,10 @@ class TargetLocks:
     def others_write(self, holder: str) -> bool:
         """Whether anyone but `holder` holds a write lock (if not, a write needs no lookup at all)."""
         return any(mode == "write" and other != holder for h in self._held.values() for other, mode in h.items())
+
+    def others_write_keys(self, holder: str) -> list[str]:
+        """Keys someone other than `holder` holds a write lock on."""
+        return sorted(k for k, h in self._held.items() if any(m == "write" and o != holder for o, m in h.items()))
 
     def write_conflict(self, keys: set[str], holder: str) -> tuple[str, str] | None:
         """(key, holder) of a write lock someone else holds on one of `keys`: what a write must not touch. Read
@@ -317,8 +329,6 @@ class WorkerPool:
         self._live: dict[str, Worker] = {}
         # block id -> (when looked up, (grid id, grid name, block name)), for check_write.
         self._block_cache: dict[str, tuple[float, tuple[str, str, str]]] = {}
-        # grid id -> (when looked up, [(id, name) of every grid in its construct]).
-        self._construct_cache: dict[str, tuple[float, list[tuple[str, str]]]] = {}
         # Approved writes still in flight: reservation token -> (sequence number, expiry).
         self._writes: dict[str, tuple[int, float]] = {}
         self._write_seq = 0
@@ -573,10 +583,16 @@ class WorkerPool:
         """Asked by a session's game tools (tools.CrewGuardBridge) before each game write: `{"ok": true}`, or
         `{"ok": false, "reason": ...}` when the write touches a grid or block another session holds a write lock
         on. Martin holds no locks, so he can't write to a worker's targets; a worker can write to its own. A block
-        counts as on its grid: a pilot's grid lock covers every thruster and gyro on it."""
+        counts as on its grid: a pilot's grid lock covers every thruster and gyro on it. While anyone else holds
+        a write lock, a write whose targets can't be worked out (the game didn't answer a lookup) is refused."""
         if not self.locks.others_write(caller):
             return {"ok": True, "reservation": self._reserve()}
-        keys = await self._write_keys(params)
+        try:
+            keys = await self._write_keys(caller, method, params)
+        except TargetsUnknown as e:
+            self.log(f"! Lock: {caller} {method} refused, its targets are unknown ({e})")
+            return {"ok": False, "reason": f"'{method}' refused: couldn't work out what it touches ({e}) while other "
+                                           "jobs hold write locks. Try again."}
         clash = self.locks.write_conflict(keys, caller)  # after the lookups: sees a lock taken while they ran
         if clash is None:
             return {"ok": True, "reservation": self._reserve()}
@@ -594,9 +610,9 @@ class WorkerPool:
         return {"ok": False, "reason": reason}
 
     def _reserve(self) -> str:
-        """An approved write, in flight until its session says write_done (or WRITE_RESERVATION_SECONDS pass): a
-        write lock taken meanwhile waits for it (_settle_writes), so a write checked before the lock existed
-        can't land after the lock holder started."""
+        """An approved write, in flight until its session says write_done (or WRITE_RESERVATION_SECONDS pass, by
+        when the plugin refuses it as stale if it hasn't run): a write lock taken meanwhile waits for it
+        (_settle_writes), so a write checked before the lock existed can't land after the lock holder started."""
         self._write_seq += 1
         token = secrets.token_urlsafe(12)
         self._writes[token] = (self._write_seq, self.clock() + WRITE_RESERVATION_SECONDS)
@@ -622,14 +638,16 @@ class WorkerPool:
             except asyncio.TimeoutError:
                 pass
 
-    async def _write_keys(self, params: dict[str, Any]) -> set[str]:
-        """Lock keys a write touches, expanded the way the game handlers expand them: its grids and blocks, the
-        members of a named group (`gridId` + `group`), each block's grid (and its name on that grid, for a lock
-        taken by a name the game couldn't place), and every grid's whole construct (rotor, piston and hinge
-        subgrids), since whole-ship writes like flight.set reach all of it."""
+    async def _write_keys(self, caller: str, method: str, params: dict[str, Any]) -> set[str]:
+        """Lock keys a write touches, expanded the way the game handlers expand them, from the game's current
+        state: its grids and blocks, the members of a named group (`gridId` + `group`), each block's grid (and its
+        name on that grid, for a lock taken by a name the game couldn't place), every grid's whole construct
+        (rotor, piston and hinge subgrids), and for a whole-ship write (flight.set, dock.gear by `gridId`) every
+        locked block on those grids. Raises TargetsUnknown when a lookup it needs fails."""
         grid_ids, block_ids = targets.write_targets(params)
         group = params.get("group")
-        if isinstance(group, str) and group.strip():
+        grouped = isinstance(group, str) and bool(group.strip())
+        if grouped:
             for grid_id in sorted(grid_ids):
                 block_ids |= await self._group_members(grid_id, group.strip())
         keys = {lock_key("block", b) for b in block_ids}
@@ -645,49 +663,98 @@ class WorkerPool:
                 keys.add(lock_key("grid", grid_name))
             if name:
                 keys.add(lock_key("blockname", f"{grid_id or '?'}/{name}"))
+        constructs = await self._constructs(grids)
+        whole: set[str] = set()
         for grid_id in sorted(grids):
-            for gid, gname in await self._construct(grid_id):
+            for gid, gname in constructs[grid_id]:
                 keys.add(lock_key("grid", gid))
                 if gname:
                     keys.add(lock_key("grid", gname))
+                if grid_id in grid_ids:
+                    whole.add(gid)
+        if method in targets.WHOLE_GRID_METHODS and not grouped and whole:
+            keys |= await self._locked_blocks_on(caller, whole)
         return keys
 
+    async def _locked_blocks_on(self, caller: str, grids: set[str]) -> set[str]:
+        """The keys of block write locks others hold on blocks of these grids (a whole-ship write reaches them)."""
+        found: set[str] = set()
+        for key in self.locks.others_write_keys(caller):
+            kind, _, target = key.partition(":")
+            if kind == "block":
+                info = await self._block_info(target)
+                if info is not None and info[0] in grids:
+                    found.add(key)
+            elif kind == "blockname" and target.startswith("*/"):  # a block the game couldn't place at spawn
+                name = target[2:]
+                for grid_id in sorted(grids):
+                    listing = await self._lookup("blocks.list", {"gridId": grid_id, "nameContains": name,
+                                                                 "includeSubgrids": False, "limit": 50})
+                    if any(str(b.get("name") or "").lower() == name for b in (listing or {}).get("blocks") or []
+                           if isinstance(b, dict)):
+                        found.add(key)
+                        break
+        return found
+
+    async def _lookup(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """A read for check_write. None when the game answered that the target isn't there (or isn't usable): the
+        write would fail the same way. Raises TargetsUnknown when the game didn't answer."""
+        try:
+            found = await asyncio.wait_for(self.bridge.call(method, params), RESOLVE_SECONDS)
+        except BridgeError as e:
+            if e.kind in GONE_KINDS:
+                return None
+            raise TargetsUnknown(f"{method}: {e}") from None
+        except asyncio.TimeoutError:
+            raise TargetsUnknown(f"{method} timed out") from None
+        return found if isinstance(found, dict) else None
+
     async def _group_members(self, grid_id: str, group: str) -> set[str]:
-        """Ids of the blocks in a group on a grid's terminal system (matched like the plugin: any case)."""
-        found = await self._resolve(self.bridge.call("groups.list", {"gridId": grid_id}))
-        groups = found.get("groups") if isinstance(found, dict) else None
+        """Ids of the blocks in a group on a grid's terminal system now (matched like the plugin: any case)."""
+        found = await self._lookup("groups.list", {"gridId": grid_id})
+        groups = (found or {}).get("groups")
         for g in groups if isinstance(groups, list) else []:
             if isinstance(g, dict) and str(g.get("name") or "").lower() == group.lower():
                 return {str(b["id"]) for b in g.get("blocks") or [] if isinstance(b, dict) and b.get("id")}
-        return set()
+        return set()  # no such group: the game refuses the write too
 
-    async def _construct(self, grid_id: str) -> list[tuple[str, str]]:
-        """(id, name) of every grid mechanically linked to this one, itself included; cached like blocks."""
-        now = self.clock()
-        cached = self._construct_cache.get(grid_id)
-        if cached is not None and now - cached[0] < BLOCK_CACHE_SECONDS:
-            return cached[1]
-        found = await self._resolve(self.bridge.call("grid.get", {"gridId": grid_id}))
-        grids = [(str(g["id"]), str(g.get("name") or "")) for g in (found or {}).get("grids") or []
-                 if isinstance(g, dict) and g.get("id")] if isinstance(found, dict) else []
-        if not any(gid == grid_id for gid, _ in grids):
-            grids.append((grid_id, ""))
-        if isinstance(found, dict):  # a failed lookup isn't cached: the next write asks again
-            self._construct_cache[grid_id] = (now, grids)
-        return grids
+    async def _constructs(self, grid_ids: set[str]) -> dict[str, list[tuple[str, str]]]:
+        """Each grid's construct now: (id, name) of every grid mechanically linked to it, itself included. Not
+        cached: a rotor head can attach or detach at any moment. One grids.list covers every grid in range (its
+        constructId); a grid it doesn't list is asked about with grid.get."""
+        if not grid_ids:
+            return {}
+        listing = await self._lookup("grids.list", {})
+        rows = [g for g in (listing or {}).get("grids") or [] if isinstance(g, dict) and g.get("id")]
+        construct_of = {str(g["id"]): str(g.get("constructId") or g["id"]) for g in rows}
+        names = {str(g["id"]): str(g.get("name") or "") for g in rows}
+        out: dict[str, list[tuple[str, str]]] = {}
+        for grid_id in grid_ids:
+            if grid_id in construct_of:
+                key = construct_of[grid_id]
+                out[grid_id] = [(gid, names[gid]) for gid, c in construct_of.items() if c == key]
+                continue
+            found = await self._lookup("grid.get", {"gridId": grid_id})
+            grids = [(str(g["id"]), str(g.get("name") or "")) for g in (found or {}).get("grids") or []
+                     if isinstance(g, dict) and g.get("id")]
+            if not any(gid == grid_id for gid, _ in grids):
+                grids.append((grid_id, ""))
+            out[grid_id] = grids
+        return out
 
     async def _block_info(self, block_id: str) -> tuple[str, str, str] | None:
         """(grid id, grid name, block name) of a block, cached for a while: flight.set names every thruster and
-        gyro many times a second while docking."""
+        gyro many times a second while docking, and a block never changes grids by itself. None for a block the
+        game says isn't there."""
         now = self.clock()
         cached = self._block_cache.get(block_id)
         if cached is not None and now - cached[0] < BLOCK_CACHE_SECONDS:
             return cached[1]
-        found = await self._resolve(self.bridge.call("block.get", {"blockId": block_id}))
-        block = (found or {}).get("block") if isinstance(found, dict) else None
+        found = await self._lookup("block.get", {"blockId": block_id})
+        block = (found or {}).get("block")
         if not isinstance(block, dict):
             return None
-        info = (str(block.get("gridId") or ""), str(found.get("gridName") or block.get("gridName") or ""),
+        info = (str(block.get("gridId") or ""), str((found or {}).get("gridName") or block.get("gridName") or ""),
                 str(block.get("name") or ""))
         self._block_cache[block_id] = (now, info)
         return info

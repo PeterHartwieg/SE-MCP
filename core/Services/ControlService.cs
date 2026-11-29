@@ -62,10 +62,14 @@ namespace SEMcp.Core.Services
             return block is IMyRemoteControl && id.IndexOf("AutoPilot", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        // Whether a flight write only stops: a property set to false or 0, an ..._Off action, or a toggle on a block
-        // that's overriding now (it turns the override off).
+        // Whether a flight write only stops: a property set to false or 0 (the thrust override, the gyro override
+        // switch, autopilot), an ..._Off action, or a toggle on a block that's overriding now (it turns the override
+        // off). A gyro axis (Pitch, Yaw, Roll and their Increase/Decrease actions) is never a stop: zeroing one axis
+        // of an active override still leaves it steering on the others; the override switch is the way to stop.
         private static bool IsStop(IMyTerminalBlock block, string id, ITerminalProperty property, JsonNode value)
         {
+            if (block is IMyGyro && id.IndexOf("Override", StringComparison.OrdinalIgnoreCase) < 0)
+                return false;
             if (property == null)
                 return id.EndsWith("_Off", StringComparison.OrdinalIgnoreCase)
                     || (FlightLeases.Overriding(block) && !id.EndsWith("_On", StringComparison.OrdinalIgnoreCase)

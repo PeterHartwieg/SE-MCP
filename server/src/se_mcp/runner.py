@@ -683,15 +683,11 @@ class ClaudeBrain:
         self.started_model = None
         # A file rather than a pipe, so a chatty stderr nobody reads can't stall the process.
         with open(self.directory / "claude-stderr.log", "wb") as stderr:
-            self.process = await asyncio.create_subprocess_exec(
+            # Windows: in its kill-on-close job before its first instruction, so its MCP servers and their
+            # children die with it even if claude exits first.
+            self.process, self.job = await claude_cli.start_process(
                 *args, cwd=self.directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=stderr, limit=16 * 1024 * 1024)
-        # Owned from the start, so its MCP servers and their children die with it even if claude exits first.
-        job = claude_cli.ProcessJob.create()
-        if job is not None and not job.assign(self.process.pid):
-            job.close()
-            job = None
-        self.job = job
         self.log(f"(Claude started{', resuming the conversation' if session else ''})")
         return self.process
 

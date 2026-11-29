@@ -398,18 +398,18 @@ def _alive(pid: int) -> bool:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Objects")
 async def test_the_job_kills_a_descendant_that_outlived_its_parent():
-    job = claude_cli.ProcessJob.create()
-    assert job is not None
-    parent = await asyncio.create_subprocess_exec(
+    """The launch path claude takes: started suspended inside the job, then resumed. The parent starts a child
+    as its very first act and exits; closing the job still ends the child."""
+    parent, job = await claude_cli.start_process(
         sys.executable, "-c",
         # The child mustn't hold the parent's stdout open, or the parent never counts as finished.
         "import subprocess, sys; d = subprocess.DEVNULL; "
         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=d, stdout=d, stderr=d); "
         "print(p.pid, flush=True)",
         stdout=asyncio.subprocess.PIPE)
+    assert job is not None
     child = 0
     try:
-        assert job.assign(parent.pid)
         child = int((await asyncio.wait_for(parent.stdout.readline(), 20)).strip())
         await asyncio.wait_for(parent.wait(), 20)  # the parent exits; its child keeps running
         assert _alive(child)
@@ -423,3 +423,34 @@ async def test_the_job_kills_a_descendant_that_outlived_its_parent():
         job.close()
         if child and _alive(child):
             subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True)
+
+
+async def test_start_process_assigns_the_job_before_the_process_runs(monkeypatch):
+    steps: list[str] = []
+
+    class RecordingJob:
+        def assign(self, pid):
+            steps.append("assign")
+            return True
+
+        def resume(self, pid):
+            steps.append("resume")
+            return True
+
+        def close(self):
+            steps.append("close")
+
+    async def fake_exec(*args, **kwargs):
+        steps.append(f"start suspended={bool(kwargs.get('creationflags', 0) & claude_cli.CREATE_SUSPENDED)}")
+        return FakeProcess([])
+
+    monkeypatch.setattr(claude_cli.ProcessJob, "create", classmethod(lambda cls, platform=None: RecordingJob()))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    process, job = await claude_cli.start_process("claude.exe")
+    assert steps == ["start suspended=True", "assign", "resume"] and job is not None
+
+    steps.clear()
+    RecordingJob.resume = lambda self, pid: (steps.append("resume"), False)[1]  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="resume"):
+        await claude_cli.start_process("claude.exe")
+    assert steps[-1] == "close"  # a process stuck suspended is ended, not left hanging
