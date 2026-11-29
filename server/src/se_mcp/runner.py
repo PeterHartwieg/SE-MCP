@@ -54,12 +54,30 @@ VOICE_TURN_RULE = (
 )
 # Added to the [Context: ...] line of each voice turn, so the rule is fresh every time.
 VOICE_TURN_HINT = "Voice turn: one short spoken sentence; no tools unless it needs the game."
+# With the worker pool (workers.py): the heavy jobs go to background workers, so the radio never goes dead.
+CREW_RULES = """
+Your crew (the martin-crew tools): you have background workers for the long jobs, so you stay on the radio.
+- Answer banter and quick lookups yourself: status, cargo, "is the door open?", one block's setting.
+- Use spawn_worker for: writing or updating programmable block scripts (role coder), multi-step navigation,
+  autopilot or docking (pilot), deep grid, resource or base audits (auditor), and long planning or research
+  (planner). Give the worker a full brief in `goal`: ids, names, constraints and what the player asked for.
+  Lock what it will change: lock_grids for the ship it flies, lock_blocks for the programmable block it writes.
+- After spawn_worker, reply at once with one short line ("On it, I'll call you when the script's ready").
+  Never start a long tool loop in your own turn for those jobs.
+- list_workers shows what's running; get_worker_result has a worker's full report; cancel_worker stops one.
+  A worker that asked for input waits for steer_worker: pass on the player's answer with it.
+- If a worker holds a write lock on a grid or block, don't operate that target yourself: steer or cancel the
+  worker instead. When spawn_worker reports a lock conflict, tell the player in a sentence.
+- [Worker] messages are not from the player: a worker finished, failed, was cancelled or needs a decision.
+  Announce it in character in one or two short sentences. Don't start new work; ask only if it needs a
+  decision. Don't read out worker ids unless they help."""
 
 
-def companion_rules(radio: bool = False) -> str:
-    """Fixed working rules for the companion. `radio=True` tightens them for spoken replies."""
+def companion_rules(radio: bool = False, crew: bool = False) -> str:
+    """Fixed working rules for the companion. `radio=True` tightens them for spoken replies; `crew=True` adds the
+    rules for handing long jobs to background workers."""
     style = RADIO_REPLY_STYLE + "\n" + VOICE_TURN_RULE if radio else REPLY_STYLE
-    return f"""You are the AI companion of a Space Engineers player, living in their suit (and in the ship when they sit
+    rules = f"""You are the AI companion of a Space Engineers player, living in their suit (and in the ship when they sit
 in one). You talk to them through the in-game chat or the Comms tab of the terminal.
 
 Every message starts with a [Context: ...] line saying where the player is and where the message came from.
@@ -79,6 +97,7 @@ How to reply:
 [Event] messages are not from the player: a watch fired. Decide whether it's worth telling them. If it is, write the
 message for them. If not (it's harmless, or you already told them), answer exactly {SILENT}. In creative mode the
 player can't suffocate, starve or run out of fuel, so stay {SILENT} about suit oxygen, energy and hydrogen there."""
+    return rules + "\n" + CREW_RULES if crew else rules
 
 
 RULES = companion_rules()
@@ -169,12 +188,17 @@ class StatusHud:
         self.started = 0.0
         self.waiting = 0
         self.error_until = 0.0
+        # With workers: what they're doing, for the idle line ("coder-1 running").
+        self.crew: Callable[[], str] | None = None
 
     def text(self) -> str:
         if self.clock() < self.error_until:
             line = f"{self.name}: couldn't answer"
         elif self.state == "idle":
             line = f"{self.name}: listening"
+            crew = self.crew() if self.crew else ""
+            if crew:
+                line += f" ({crew})"
         else:
             seconds = int(self.clock() - self.started)
             doing = self.tool.replace("_", " ") if self.state == "tool" and self.tool else "thinking"
@@ -545,12 +569,35 @@ def code_stamp() -> float:
     return max((p.stat().st_mtime for p in package.rglob("*") if p.suffix in (".py", ".md")), default=0.0)
 
 
-def mcp_config(directory: Path) -> Path:
-    """An MCP config that starts this same server with this same Python, so the runner needs no other setup."""
+@dataclass(frozen=True)
+class CrewLink:
+    """How a Claude process reaches the runner's worker pool (workers.py): its loopback URL, a token, and which
+    side it is. `main` (Martin) gets the crew tools as the `martin-crew` MCP server; a `worker` gets `crew-report`."""
+
+    url: str
+    token: str
+    role: str = "main"
+
+    @property
+    def server(self) -> str:
+        return "martin-crew" if self.role == "main" else "crew-report"
+
+
+def mcp_config(directory: Path, crew: CrewLink | None = None, readonly: bool = False) -> Path:
+    """An MCP config that starts this same server with this same Python, so the runner needs no other setup.
+    With `crew`, a second server (se_mcp.workers_mcp) proxies the crew tools to the runner's worker pool.
+    `readonly` starts the game tools with SE_MCP_READONLY=1 (read-only workers)."""
     path = directory / "mcp.json"
-    config = {"mcpServers": {"space-engineers": {"command": sys.executable, "args": ["-m", "se_mcp"]}}}
+    game: dict[str, Any] = {"command": sys.executable, "args": ["-m", "se_mcp"]}
+    if readonly:
+        game["env"] = {"SE_MCP_READONLY": "1"}
+    servers: dict[str, Any] = {"space-engineers": game}
+    if crew is not None:
+        servers[crew.server] = {"command": sys.executable, "args": ["-m", "se_mcp.workers_mcp"],
+                                "env": {"SE_MCP_CREW_URL": crew.url, "SE_MCP_CREW_TOKEN": crew.token,
+                                        "SE_MCP_CREW_ROLE": crew.role}}
     directory.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    path.write_text(json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8")
     return path
 
 
@@ -560,8 +607,8 @@ class ClaudeBrain:
     changes."""
 
     def __init__(self, claude: str, directory: Path, conversation: Conversation, model: str | None = None,
-                 timeout: float = 600, log: Callable[[str], None] = print, effort: str | None = "medium",
-                 radio: bool = False):
+                 timeout: float | None = 600, log: Callable[[str], None] = print, effort: str | None = "medium",
+                 radio: bool = False, crew: CrewLink | None = None, readonly: bool = False):
         self.claude = claude
         self.directory = directory
         self.conversation = conversation
@@ -570,7 +617,8 @@ class ClaudeBrain:
         self.log = log
         self.effort = effort
         self.radio = radio
-        self.config = mcp_config(directory)
+        self.crew = crew
+        self.config = mcp_config(directory, crew, readonly)
         self.process: asyncio.subprocess.Process | None = None
         self.soul_stamp: float | None = None
         self.code_stamp: float | None = None
@@ -586,11 +634,25 @@ class ClaudeBrain:
         """The MCP server code (tools, soul presets) changed since this Claude process started it."""
         return code_stamp() != self.code_stamp
 
+    def allowed_tools(self) -> list[str]:
+        """The MCP servers whose tools run without a permission prompt (Claude Code's own tools are off)."""
+        return ["mcp__space-engineers"] + ([f"mcp__{self.crew.server}"] if self.crew else [])
+
+    def system_prompt(self) -> str:
+        """Martin's rules and soul. Read when the process starts, so a soul edit applies from the next turn."""
+        soul = companion.read_soul()
+        self.soul_stamp = companion.soul_path().stat().st_mtime
+        return f"{companion_rules(self.radio, crew=self.crew is not None)}\n\n# Your soul (SOUL.md)\n\n{soul}"
+
+    def environment(self) -> dict[str, str]:
+        # Headless turns otherwise start before the MCP server connects, with no game tools at all.
+        return {**os.environ, "MCP_CONNECTION_NONBLOCKING": "false"}
+
     def cli_args(self, session: str | None, system: str) -> list[str]:
         """The `claude` command line for one headless companion process."""
         args = [self.claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--mcp-config", str(self.config), "--strict-mcp-config", "--tools", "",
-                "--allowedTools", "mcp__space-engineers", "--append-system-prompt", system]
+                "--allowedTools", ",".join(self.allowed_tools()), "--append-system-prompt", system]
         if self.model:
             args += ["--model", self.model]
         if self.effort:
@@ -600,13 +662,10 @@ class ClaudeBrain:
         return args
 
     async def _start(self) -> asyncio.subprocess.Process:
-        soul = companion.read_soul()
-        self.soul_stamp = companion.soul_path().stat().st_mtime
         self.code_stamp = code_stamp()
-        system = f"{companion_rules(self.radio)}\n\n# Your soul (SOUL.md)\n\n{soul}"
+        system = self.system_prompt()  # Martin's also stamps the soul; a worker's has none
         args = self.cli_args(self.conversation.current(), system)
-        # Headless turns otherwise start before the MCP server connects, with no game tools at all.
-        env = {**os.environ, "MCP_CONNECTION_NONBLOCKING": "false"}
+        env = self.environment()
         # A file rather than a pipe, so a chatty stderr nobody reads can't stall the process.
         with open(self.directory / "claude-stderr.log", "wb") as stderr:
             self.process = await asyncio.create_subprocess_exec(
@@ -644,7 +703,7 @@ class ClaudeBrain:
                 result = await asyncio.wait_for(self._read_result(process, progress), self.timeout)
             except asyncio.TimeoutError:
                 await self._stop()
-                raise RuntimeError(f"it took longer than {self.timeout:g}s") from None
+                raise RuntimeError(f"it took longer than {self.timeout or 0:g}s") from None
             except (ConnectionError, OSError, EOFError) as e:
                 await self._stop()
                 detail = self._stderr()
@@ -725,6 +784,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="also post spoken replies (and voice errors) in the in-game chat as subtitles "
                             "(default: voice and the HUD banner only)")
 
+    crew = parser.add_argument_group("background workers")
+    crew.add_argument("--worker-model", default="opus",
+                      help="model for background workers (PB scripts, piloting, audits, plans; default: opus)")
+    crew.add_argument("--worker-effort", choices=EFFORT_CHOICES, default="medium",
+                      help="Claude Code reasoning effort for workers, passed as --effort (default: medium)")
+    crew.add_argument("--no-workers", action="store_true",
+                      help="no background workers: the companion does every job in its own turn")
+
     core = parser.add_argument_group("physical AI core (--require-ai-core)")
     core.add_argument("--require-ai-core", action="store_true",
                       help="only answer while a powered block tagged --ai-core-tag is on your grids and you're "
@@ -734,25 +801,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def run_all(runner: Runner, call: Any | None = None) -> None:
-    """The chat/event runner, plus the voice call loop when --voice is on. Voice is a sidecar: if it fails (a
-    microphone that won't open, say), chat, Comms and watches carry on without it."""
-    if call is None:
-        await runner.run()
-        return
+async def run_all(runner: Runner, call: Any | None = None, pool: Any | None = None) -> None:
+    """The chat/event runner, plus the voice call loop when --voice is on and the worker pool (workers.py) unless
+    --no-workers. Voice is a sidecar: if it fails (a microphone that won't open, say), chat, Comms and watches carry
+    on without it. On the way out every worker is stopped, so Ctrl+C leaves no Claude running or ship flying."""
+    sidecars: list[asyncio.Task[None]] = []
+    if call is not None:
+        async def voice() -> None:
+            try:
+                await call.run()
+            except Exception as e:
+                runner.log(f"! Voice calls stopped: {e}. Chat, Comms and watches still work.")
 
-    async def voice() -> None:
-        try:
-            await call.run()
-        except Exception as e:
-            runner.log(f"! Voice calls stopped: {e}. Chat, Comms and watches still work.")
-
-    sidecar = asyncio.create_task(voice())
+        sidecars.append(asyncio.create_task(voice()))
     try:
+        if pool is not None:
+            from .workers import Announcer
+            await pool.start()
+            runner.status.crew = pool.summary
+            sidecars.append(asyncio.create_task(Announcer(runner, pool, call).run()))
         await runner.run()
     finally:
-        sidecar.cancel()
-        await asyncio.gather(sidecar, return_exceptions=True)
+        for task in sidecars:
+            task.cancel()
+        await asyncio.gather(*sidecars, return_exceptions=True)
+        if pool is not None:
+            await pool.shutdown()
 
 
 def main() -> None:
@@ -775,9 +849,15 @@ def main() -> None:
         directory / "conversation.json",
         idle_reset_seconds=idle_reset_seconds(args.idle_reset_hours),
     ).load()
-    brain = ClaudeBrain(args.claude, directory, conversation, args.model, args.timeout, log,
-                        effort=args.effort, radio=radio)
     bridge = Bridge()
+    pool = None
+    if not args.no_workers:
+        from .workers import WorkerPool
+        pool = WorkerPool(bridge, args.claude, directory / "workers", model=args.worker_model,
+                          effort=args.worker_effort, log=log)
+        pool.bind()  # the port goes in Martin's MCP config before Claude starts
+    brain = ClaudeBrain(args.claude, directory, conversation, args.model, args.timeout, log,
+                        effort=args.effort, radio=radio, crew=pool.link() if pool else None)
     runner = Runner(bridge, brain, log, radio=radio)
     banner = CommsBanner(bridge, args.ai_core_tag)
     call = None
@@ -799,15 +879,18 @@ def main() -> None:
     idle = ("No idle session reset." if args.idle_reset_hours <= 0
             else f"Idle reset after {args.idle_reset_hours:g} hours.")
     extras = ", radio replies" if radio else ""
+    workers_line = (f"Workers: model {args.worker_model}, effort {args.worker_effort} (no cap, no timeout)."
+                    if pool else "Workers: off (--no-workers).")
     print(f"SE-MCP companion: answering '/ai' chat, the Comms tab and watches with {args.claude} "
           f"(model {args.model}, effort {args.effort}{extras}).\n"
+          f"{workers_line}\n"
           f"Personality: {companion.soul_path()}. {idle} Ctrl+C to stop.", flush=True)
     if call:
         print(f"Voice: hold '{args.ptt}' to talk ({call.describe()}).", flush=True)
     if args.require_ai_core:
         print(f"AI core: answers only with a link to a powered '{args.ai_core_tag}' block.", flush=True)
     try:
-        asyncio.run(run_all(runner, call))
+        asyncio.run(run_all(runner, call, pool))
     except KeyboardInterrupt:
         pass
 

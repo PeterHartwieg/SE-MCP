@@ -231,6 +231,9 @@ Options:
 | `--claude <path>` | `claude` on PATH | Path to the Claude Code program if it isn't on PATH |
 | `--voice` | off | Push-to-talk voice calls into the same conversation (see [Voice calls](#voice-calls)) |
 | `--require-ai-core` | off | Only answer while you have a link to a powered `[AI-CORE]` block (see [The AI core](#the-ai-core)) |
+| `--worker-model <name>` | `opus` | Model for background workers (see [Background workers](#background-workers)) |
+| `--worker-effort <level>` | `medium` | Reasoning effort for workers, passed as `--effort` to their `claude` processes |
+| `--no-workers` | off | No background workers: the companion does every job in its own turn |
 
 ### Voice calls
 
@@ -270,6 +273,28 @@ The key hook is global, so the key also reaches the game and any window you're t
 
 OpenAI bills transcription and speech per use on your API account; this is separate from the Claude plan that does the thinking.
 
+### Background workers
+
+Martin (the companion you talk to) stays on the radio; workers do the heavy jobs. Writing a programmable block script, flying a ship somewhere, a deep audit of a base or a long plan can take minutes. Instead of going quiet for that long, the companion hands the job to a **background worker**, says one short line ("On it, I'll call you when the script's ready") and is free for the next question. When the worker finishes, fails, or needs a decision, the companion tells you over the radio (or in chat without `--voice`), in its own voice.
+
+Each worker is its own headless Claude Code process, started by the runner, with the game tools and a brief from the companion. Workers don't get the personality: they're dry specialists that report back, and the companion puts the news in its own words. There are four roles:
+
+| Role | For | Access | Usually locks |
+|---|---|---|---|
+| `coder` | Writing and updating programmable block scripts (reads `se://pb-primer`; old code is backed up before each write) | write | the programmable block (and its grid) |
+| `pilot` | Navigation, autopilot, docking, landing (reads the ship's notes first) | write | the ship or rover |
+| `auditor` | Deep grid, resource or base audits | read | nothing, or a read lock |
+| `planner` | Long planning and research | read | nothing |
+
+- **No cap, no timer.** Start as many workers as you like. A worker runs until it's done, is cancelled ("cancel the docking job"), or the runner stops.
+- **Locks.** A job that writes to a grid or a block locks it, so two workers never fight over the same ship or script. Read jobs share. If a target is taken, the companion tells you which job holds it. Read-only workers (`auditor`, `planner`) can't change the game at all.
+- **Questions.** Before something risky (overwriting a script that isn't theirs, docking somewhere new), a worker asks. The companion passes the question on, and your answer goes back to the worker, which carries on where it stopped.
+- **The announcement waits for the radio.** News never talks over you: it waits until you're not holding push-to-talk and nothing is being said. With `--require-ai-core`, workers keep working while you're out of range, and the news waits until the link is back ("While you were out of range, the hangar script compiled"). Several finished jobs are announced one at a time, oldest first.
+- **Stopping the runner** (Ctrl+C) stops every worker's Claude process and turns off the autopilot and flight overrides on any ship a pilot was flying. News that hasn't been announced yet is dropped.
+- The HUD status line shows the workers while the companion is idle: `Martin: listening (hangar-script running)`.
+
+Usage counts against your Claude plan per worker, like the companion's own turns. To run the companion on a faster model and keep the workers on Opus: `uv run se-mcp-runner --voice --model sonnet`.
+
 ### The AI core
 
 With `--require-ai-core`, the AI is a physical thing in your world rather than a voice in your suit: it lives in a block named `[AI-CORE]` (set your own tag with `--ai-core-tag`) and you can only reach it over the antenna network. Before each message it checks the game:
@@ -287,7 +312,7 @@ To set it up:
 
 ### What it can and can't do
 
-- It has this project's game tools only. Claude Code's own tools (files, shell, web) are switched off, so it can't touch your PC. Its game tools are approved in advance, so it doesn't stop to ask permission. The plugin's settings still apply: `readOnly`, `allowWeapons` and the rest.
+- It has this project's game tools only, plus the crew tools for its workers. Claude Code's own tools (files, shell, web) are switched off, for the workers too, so it can't touch your PC. Its game tools are approved in advance, so it doesn't stop to ask permission. The plugin's settings still apply: `readOnly`, `allowWeapons` and the rest.
 - It keeps one conversation going across play sessions (Claude Code auto-compacts when the context fills up). Type `/ai reset` to start a new one, or pass `--idle-reset-hours 3` to expire a session after 3 hours of quiet.
 - It's told to keep replies to one or two short spoken sentences and ask before risky actions; personalities can't remove those rules. Pass `--radio` for tighter radio-callout replies, and to strip markdown before the text is posted.
 - Its files live in `%AppData%\SpaceEngineers\SEMcp\runner\`: the personality, conversation id, and `claude-stderr.log`, which records errors from the Claude process. Set `SE_MCP_RUNNER_DIR` to move them.
