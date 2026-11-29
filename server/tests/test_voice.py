@@ -17,7 +17,7 @@ import pytest
 
 from se_mcp import ai_core, voice
 from se_mcp.bridge import Bridge
-from se_mcp.runner import CommsBanner, Runner, StatusHud, Turn, build_parser
+from se_mcp.runner import CommsBanner, Runner, StatusHud, Turn, build_parser, run_all
 
 from .fake_bridge import TOKEN, FakeGame, default_handlers
 from .test_runner import FakeBrain, chat, chats
@@ -115,15 +115,15 @@ def test_player_resamples_and_fills_the_device_channels():
     assert rate == 48000 and device == 2 and frames.shape == (48000, 2)
 
 
-def test_recorder_keeps_a_short_preroll_and_only_the_held_audio():
-    rec = voice.Recorder(sd=FakeSD(), preroll_seconds=0.1)
+def test_recorder_keeps_only_the_held_audio():
+    rec = voice.Recorder(sd=FakeSD())
     rec.rate = 1000
     for _ in range(10):  # 1 s of idle mic, 100 samples a block
         rec.feed(np.full((100, 1), 0.1, dtype=np.float32))
     rec.start()
     rec.feed(np.full((300, 2), 0.5, dtype=np.float32))  # stereo is mixed down
     clip = rec.stop()
-    assert len(clip) == 100 + 300 and np.allclose(clip[-300:], 0.5)
+    assert len(clip) == 300 and np.allclose(clip, 0.5)  # nothing from before the key went down
     rec.feed(np.ones((100, 1), dtype=np.float32))
     assert len(rec.stop()) == 0  # nothing kept once released
 
@@ -327,9 +327,10 @@ def banners(game: FakeGame) -> list[str]:
 
 
 class FakePtt:
-    def __init__(self):
+    def __init__(self, hold: float = 0):
         self.started = self.stopped = False
         self.presses = asyncio.Queue()
+        self.hold = hold
 
     def start(self, loop):
         self.started = True
@@ -341,7 +342,7 @@ class FakePtt:
         await self.presses.get()
 
     async def wait_release(self):
-        await asyncio.sleep(0)
+        await asyncio.sleep(self.hold)
 
 
 class FakeRecorder:
@@ -485,6 +486,7 @@ async def test_no_link_to_the_core_means_static_and_no_claude():
     brain = FakeBrain()
     async with FakeGame(handlers()) as game:
         call = make_call(game, brain, gate=lost_gate)
+        call.ptt.hold, call.min_seconds = 0.1, 0.05
         await call.on_press()
     assert brain.asked == [] and call.stt.clips == [] and call.tts.said == []
     assert banners(game) == ["COMMS LOST — NO LINK TO [AI-CORE]"]  # fades on its own (short ttl)
@@ -566,3 +568,139 @@ async def test_the_call_loop_survives_errors_and_cleans_up():
     assert logged.count("! Voice: TTS down") == 2
     assert call.ptt.started and call.ptt.stopped and call.recorder.opened and call.recorder.closed
     assert banners(game)[-1] == "-"
+
+
+async def test_a_tap_of_the_key_with_no_link_plays_no_static():
+    brain = FakeBrain()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, gate=lost_gate)
+        await call.on_press()  # released at once: typing a 'v' somewhere
+    assert call.player.played == [] and banners(game) == [] and brain.asked == []
+    assert not call.recorder.recording
+
+
+async def test_the_clip_ends_at_key_up_even_while_the_link_check_is_pending():
+    class HeldPtt(FakePtt):
+        def __init__(self):
+            super().__init__()
+            self.released = asyncio.Event()
+
+        async def wait_release(self):
+            await self.released.wait()
+
+    checking = asyncio.Event()
+    answer: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    def slow_gate(bridge, banner, call):
+        async def slow(bridge, tag):
+            checking.set()
+            return await answer
+
+        return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=slow)
+
+    brain = FakeBrain("Copy.")
+    async with FakeGame(handlers()) as game:
+        rec = voice.Recorder(sd=FakeSD())
+        rec.rate = 1000
+        call = make_call(game, brain, recorder=rec, gate=slow_gate)
+        call.ptt = HeldPtt()
+        rec.feed(np.full((500, 1), 0.9, dtype=np.float32))  # before the key went down
+        task = asyncio.create_task(call.on_press())
+        await checking.wait()
+        rec.feed(np.full((500, 1), 0.5, dtype=np.float32))  # while held
+        call.ptt.released.set()
+        await asyncio.sleep(0.05)
+        rec.feed(np.full((500, 1), 0.1, dtype=np.float32))  # after key-up, the check still pending
+        answer.set_result(ai_core.Link(True, "antenna link to Mars Hab", via="antenna"))
+        await task
+    clip, = call.stt.clips
+    with wave.open(io.BytesIO(clip)) as w:
+        samples = voice.pcm16_to_float(w.readframes(w.getnframes()))
+    assert len(samples) == 500 and np.allclose(samples, 0.5, atol=1e-3)
+
+
+async def test_a_link_lost_during_transcription_never_reaches_claude():
+    links = iter([True, False])
+
+    def dropping_gate(bridge, banner, call):
+        async def check(bridge, tag):
+            if next(links):
+                return ai_core.Link(True, "antenna link", via="antenna")
+            return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+        return ai_core.AiCoreGate(bridge, banner=banner, static=call.play_static, check=check)
+
+    brain = FakeBrain()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, gate=dropping_gate)
+        await call.on_press()
+    assert brain.asked == [] and call.tts.said == [] and len(call.stt.clips) == 1
+    assert banners(game)[-1] == "COMMS LOST — NO LINK TO [AI-CORE]"
+    (samples, rate), = call.player.played  # the dead-channel static
+    assert samples > voice.TTS_RATE
+
+
+async def test_a_failed_transcription_is_reported_in_game_without_details():
+    class BrokenTranscriber(FakeTranscriber):
+        async def transcribe(self, wav):
+            raise RuntimeError("Incorrect API key provided: sk-ab***cd")
+
+    logged = []
+    brain = FakeBrain()
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, stt=BrokenTranscriber())
+        call.log = logged.append
+        await call.on_press()
+    assert brain.asked == [] and banners(game)[-1] == "-"
+    assert chats(game) == [("Hab AI", "[Voice: couldn't transcribe, check the terminal]")]
+    assert any("Incorrect API key" in line for line in logged)
+
+
+async def test_a_microphone_that_will_not_open_leaves_chat_running():
+    class DeadMic(FakeRecorder):
+        def open(self):
+            raise OSError("Error opening InputStream: Invalid device")
+
+    logged = []
+    brain = FakeBrain("Hydrogen is at 80%.")
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, brain, recorder=DeadMic())
+        call.runner.log = logged.append
+        task = asyncio.create_task(run_all(call.runner, call))
+        call.runner.queue.put_nowait(chat("fuel?"))
+        for _ in range(100):
+            if chats(game):
+                break
+            await asyncio.sleep(0.02)
+        assert not task.done()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert chats(game) == [("Hab AI", "Hydrogen is at 80%.")]
+    assert call.ptt.started and call.ptt.stopped
+    assert any(line.startswith("! Voice calls stopped: Error opening InputStream") for line in logged)
+
+
+async def test_chat_without_a_link_still_answers_when_the_speaker_is_gone():
+    async def unplugged():
+        raise OSError("Device unavailable")
+
+    async def no_link(bridge, tag):
+        return ai_core.Link(False, "out of antenna range of Mars Hab")
+
+    async with FakeGame(handlers()) as game:
+        bridge = Bridge(port=game.port, token=TOKEN)
+        runner = runner_for(bridge)
+        runner.gate = ai_core.AiCoreGate(bridge, banner=CommsBanner(bridge), static=unplugged, check=no_link,
+                                         log=lambda _: None)
+        await runner.handle(chat("status?"))
+    assert chats(game) == [("Hab AI", "[No signal: out of antenna range of Mars Hab]")]
+    assert banners(game) == ["COMMS LOST — NO LINK TO [AI-CORE]"]
+
+
+async def test_core_gating_without_voice_plays_static_on_the_output_device():
+    sd = FakeSD()
+    play = voice.static_player("sonar", sd)
+    await play()
+    (frames, rate, device), = sd.played
+    assert device == 2 and rate == 48000 and len(frames) > 48000

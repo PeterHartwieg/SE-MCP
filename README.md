@@ -256,7 +256,7 @@ The key hook is global, so the key also reaches the game and any window you're t
 |---|---|---|
 | `--ptt <key>` | `v` | Push-to-talk: a letter, a key name (`f13`, `ctrl_r`, `caps_lock`, ...), or `mouse4`/`mouse5` |
 | `--mic-device <n or name>` | system default | Microphone to record from |
-| `--output-device <n or name>` | system default | Where spoken replies (and static) play |
+| `--output-device <n or name>` | system default | Where spoken replies (and static) play; with `--require-ai-core` alone, only the static |
 | `--list-audio-devices` | | Print input and output devices and exit |
 | `--stt-model <name>` | `gpt-4o-mini-transcribe` | OpenAI transcription model; `whisper-1` works too |
 | `--tts-provider <name>` | `openai` | `openai` (`gpt-4o-mini-tts`) or `elevenlabs` (needs `ELEVENLABS_API_KEY`; transcription still uses OpenAI) |

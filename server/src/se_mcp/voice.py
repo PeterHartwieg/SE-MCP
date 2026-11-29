@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import collections
 import io
 import os
 import threading
 import wave
-from typing import Any, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 import numpy as np
 
@@ -196,18 +195,15 @@ def resolve_device(spec: str | int | None, kind: str, sd: Any) -> int | None:
 
 
 class Recorder:
-    """The microphone, kept open so the first syllable isn't lost; keeps audio only between start() and stop()
-    (plus a short pre-roll from just before the key went down)."""
+    """The microphone, kept open so the first syllable isn't lost; keeps audio only between start() and stop()."""
 
-    def __init__(self, device: int | None = None, sd: Any = None, preroll_seconds: float = 0.25):
-        self.device, self.sd, self.preroll_seconds = device, sd, preroll_seconds
+    def __init__(self, device: int | None = None, sd: Any = None):
+        self.device, self.sd = device, sd
         self.rate = 16000
         self.stream: Any = None
         self.recording = False
         self._lock = threading.Lock()
         self._chunks: list[np.ndarray] = []
-        self._preroll: collections.deque[np.ndarray] = collections.deque()
-        self._preroll_len = 0
 
     def open(self) -> None:
         sd = self.sd or _sounddevice()
@@ -230,18 +226,10 @@ class Recorder:
         with self._lock:
             if self.recording:
                 self._chunks.append(mono)
-                return
-            self._preroll.append(mono)
-            self._preroll_len += len(mono)
-            limit = int(self.rate * self.preroll_seconds)
-            while self._preroll and self._preroll_len - len(self._preroll[0]) >= limit:
-                self._preroll_len -= len(self._preroll.popleft())
 
     def start(self) -> None:
         with self._lock:
-            self._chunks = list(self._preroll)
-            self._preroll.clear()
-            self._preroll_len = 0
+            self._chunks = []
             self.recording = True
 
     def stop(self) -> np.ndarray:
@@ -274,6 +262,17 @@ class Player:
 
     async def play(self, samples: np.ndarray, rate: int) -> None:
         await asyncio.to_thread(self.play_blocking, samples, rate)
+
+
+def static_player(output_device: str | int | None = None, sd: Any = None) -> Callable[[], Awaitable[None]]:
+    """Dead-channel static on the --output-device, for --require-ai-core without --voice (no mic, PTT or API)."""
+    sd = sd or _sounddevice()
+    player = Player(resolve_device(output_device, "output", sd), sd)
+
+    async def play() -> None:
+        await player.play(dead_channel_static(TTS_RATE), TTS_RATE)
+
+    return play
 
 
 # ---------------------------------------------------------------------------------------------------- push-to-talk
@@ -453,9 +452,9 @@ class VoiceCall:
         await self.player.play(dead_channel_static(TTS_RATE), TTS_RATE)
 
     async def run(self) -> None:
-        self.ptt.start(asyncio.get_running_loop())
-        self.recorder.open()
         try:
+            self.ptt.start(asyncio.get_running_loop())
+            self.recorder.open()
             while True:
                 await self.ptt.wait_press()
                 try:
@@ -465,24 +464,46 @@ class VoiceCall:
                 except Exception as e:  # a bad clip or a TTS hiccup must not end the call loop
                     self.log(f"! Voice: {e}")
                     await self.banner.clear()
+                    await self._post(await self.voice_event(), "[Voice error: check the terminal]")
         finally:
             self.ptt.stop()
             self.recorder.close()
             await self.banner.clear()
 
+    async def _record_until_release(self) -> np.ndarray:
+        """Stops the recording the moment the key goes up, whatever else (link check, HUD) is still running."""
+        try:
+            await self.ptt.wait_release()
+        finally:
+            samples = self.recorder.stop()
+        return samples
+
     async def on_press(self) -> None:
+        loop = asyncio.get_running_loop()
+        pressed = loop.time()
         self.recorder.start()
-        gate = self.runner.gate
-        if gate is not None:
-            link = await gate.check()
-            if not link.ok:
-                self.recorder.stop()
-                self.log(f"! Comms lost: {link.reason}")
-                await gate.lost(until=self.ptt.wait_release())
-                return
-        await self.banner.show("open")
-        await self.ptt.wait_release()
-        samples = self.recorder.stop()
+        release = asyncio.ensure_future(self._record_until_release())
+        try:
+            gate = self.runner.gate
+            if gate is not None:
+                link = await gate.check()
+                if not link.ok:
+                    self.recorder.stop()
+                    # A tap of the key (or typing it elsewhere) isn't a call: no static for that.
+                    tap = self.min_seconds - (loop.time() - pressed)
+                    if tap > 0:
+                        done, _ = await asyncio.wait({release}, timeout=tap)
+                        if done:
+                            return
+                    self.log(f"! Comms lost: {link.reason}")
+                    await gate.lost(until=release)
+                    return
+            await self.banner.show("open")
+            samples = await release
+        finally:
+            if not release.done():
+                release.cancel()
+                await asyncio.gather(release, return_exceptions=True)
         if len(samples) < self.recorder.rate * self.min_seconds:
             await self.banner.clear()
             return
@@ -503,7 +524,13 @@ class VoiceCall:
 
     async def converse(self, samples: np.ndarray, rate: int) -> None:
         await self.banner.show("thinking")
-        text = await self.stt.transcribe(wav_bytes(samples, rate))
+        try:
+            text = await self.stt.transcribe(wav_bytes(samples, rate))
+        except Exception as e:  # bad key, no quota, network: say so in game, details (not the key) in the terminal
+            self.log(f"! Voice: couldn't transcribe: {e}")
+            await self.banner.clear()
+            await self._post(await self.voice_event(), "[Voice: couldn't transcribe, check the terminal]")
+            return
         if not text:
             self.log("(voice: heard nothing)")
             await self.banner.clear()
@@ -511,13 +538,22 @@ class VoiceCall:
         event = await self.voice_event()
         event["text"] = text
         self.log(f"> {event['context'].get('player')} (voice): {text}")
+        lost = None
         try:
             async with self.runner.turn_lock:
-                turn = await self.runner.think(event, f"{context_line(event)}\n{text}", progress=self.banner.using)
+                # The link may have dropped while recording, transcribing or waiting for a chat turn.
+                lost = await self.runner.link_lost()
+                if lost is None:
+                    turn = await self.runner.think(event, f"{context_line(event)}\n{text}", progress=self.banner.using)
         except Exception as e:
             self.log(f"! {e}")
             await self.banner.clear()
             await self._post(event, f"I couldn't answer that: {e}")
+            return
+        if lost is not None:
+            assert self.runner.gate is not None
+            self.log(f"! Comms lost: {lost.reason}")
+            await self.runner.gate.lost()
             return
         reply = spoken_text(turn.reply) or turn.reply.strip()
         if not reply or reply.strip(" .").upper() == SILENT:

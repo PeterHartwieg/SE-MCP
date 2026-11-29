@@ -76,8 +76,32 @@ async def test_an_antenna_on_a_subgrid_of_the_core_ship_counts():
 
 
 async def test_out_of_antenna_range_loses_comms():
-    link = await check(handlers(signals=[signal(ROVER), signal(HAB, distance=2500, radius=2000)]))
+    link = await check(handlers(signals=[signal(ROVER)]))  # the game relays nothing from the hab
     assert not link.ok and link.reason == "out of antenna range of Mars Hab"
+
+
+async def test_a_signal_the_game_receives_counts_even_past_the_ship_centre_distance():
+    # `distance` is from the listening ship's centre; its antenna, nearer the edge, still hears the hab
+    link = await check(handlers(signals=[signal(HAB, distance=2050, radius=2000)]))
+    assert link.ok and link.via == "antenna"
+
+
+async def test_a_tagged_block_on_a_foreign_subgrid_is_not_your_core():
+    grids = [grid(ROVER, "Rover")]  # the pirate subgrid on the rover's crane isn't one of yours
+    blocks = {ROVER: [block("9", "Pirate [AI-CORE]", PIRATE)]}
+    link = await check(handlers(grids=grids, blocks=blocks, signals=[signal(PIRATE)]))
+    assert not link.ok and link.reason == "no block named [AI-CORE] on your grids"
+
+
+async def test_an_unreachable_core_does_not_hide_a_reachable_one():
+    blocks = {HAB: [block("71", "Hab AI [AI-CORE]", HAB)],
+              ROVER: [block("81", "Rover [AI-CORE]", ROVER, type="MyTerminalBlock")]}
+    link = await check(handlers(blocks=blocks, controlled={"kind": "Cockpit", "gridId": ROVER, "gridName": "Rover"}))
+    assert link.ok and link.via == "seated" and link.core["id"] == "81" and link.grid == "Rover"
+    link = await check(handlers(blocks=blocks, signals=[signal(ROVER)]))
+    assert link.ok and link.via == "antenna" and link.core["id"] == "81"
+    link = await check(handlers(blocks=blocks))
+    assert not link.ok and link.reason == "out of antenna range of Mars Hab"  # the preferred core is named
 
 
 async def test_beacons_and_suits_do_not_carry_the_link():
@@ -162,3 +186,18 @@ async def test_the_gate_without_a_speaker_only_shows_the_banner():
 
     await ai_core.AiCoreGate(None, banner=Banner()).lost()
     assert shown == ["lost"]
+
+
+async def test_static_that_fails_to_play_still_shows_the_banner():
+    shown, logged = [], []
+
+    class Banner:
+        async def show(self, state):
+            shown.append(state)
+
+    async def unplugged():
+        raise OSError("Device unavailable")
+
+    gate = ai_core.AiCoreGate(None, banner=Banner(), static=unplugged, log=logged.append)
+    await gate.lost()
+    assert shown == ["lost"] and logged == ["! Couldn't play the static: Device unavailable"]

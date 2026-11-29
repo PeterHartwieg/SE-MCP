@@ -706,19 +706,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def run_all(runner: Runner, call: Any | None = None) -> None:
-    """The chat/event runner, plus the voice call loop when --voice is on."""
+    """The chat/event runner, plus the voice call loop when --voice is on. Voice is a sidecar: if it fails (a
+    microphone that won't open, say), chat, Comms and watches carry on without it."""
     if call is None:
         await runner.run()
         return
-    tasks = [asyncio.create_task(runner.run()), asyncio.create_task(call.run())]
+
+    async def voice() -> None:
+        try:
+            await call.run()
+        except Exception as e:
+            runner.log(f"! Voice calls stopped: {e}. Chat, Comms and watches still work.")
+
+    sidecar = asyncio.create_task(voice())
     try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        for task in done:
-            task.result()
+        await runner.run()
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        sidecar.cancel()
+        await asyncio.gather(sidecar, return_exceptions=True)
 
 
 def main() -> None:
@@ -754,8 +759,14 @@ def main() -> None:
         except voice.VoiceSetupError as e:
             sys.exit(str(e))
     if args.require_ai_core:
-        runner.gate = ai_core.AiCoreGate(bridge, args.ai_core_tag, banner,
-                                         static=call.play_static if call else None)
+        static = call.play_static if call else None
+        if static is None:  # no --voice: still play the dead channel, on --output-device
+            try:
+                from . import voice
+                static = voice.static_player(args.output_device)
+            except Exception as e:  # sounddevice/PortAudio missing, or no such device: banner and reply only
+                log(f"(No lost-comms static: {e})")
+        runner.gate = ai_core.AiCoreGate(bridge, args.ai_core_tag, banner, static=static, log=log)
     idle = ("No idle session reset." if args.idle_reset_hours <= 0
             else f"Idle reset after {args.idle_reset_hours:g} hours.")
     extras = ", radio replies" if radio else ""

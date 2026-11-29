@@ -38,7 +38,9 @@ def _is_programmable(block: dict[str, Any]) -> bool:
 
 
 async def find_core(bridge: Bridge, tag: str, grids: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every block whose name contains `tag` on these grids, best candidate first: working, then programmable."""
+    """Every block whose name contains `tag` on these grids, best candidate first: working, then programmable.
+    Blocks on subgrids that aren't in `grids` (someone else's, docked or mechanically attached) are skipped."""
+    eligible = {str(g["id"]) for g in grids}
     tagged: list[dict[str, Any]] = []
     seen_constructs: set[str] = set()
     for grid in grids:
@@ -47,13 +49,18 @@ async def find_core(bridge: Bridge, tag: str, grids: list[dict[str, Any]]) -> li
             continue  # blocks.list already covered this ship's subgrids
         seen_constructs.add(construct)
         listing = await bridge.call("blocks.list", {"gridId": grid["id"], "nameContains": tag, "includeSubgrids": True})
-        tagged += [b for b in (listing or {}).get("blocks") or [] if tag.lower() in (b.get("name") or "").lower()]
-    working = lambda b: bool(b.get("functional") and b.get("working"))  # noqa: E731
-    return sorted(tagged, key=lambda b: (not working(b), not _is_programmable(b)))
+        tagged += [b for b in (listing or {}).get("blocks") or []
+                   if tag.lower() in (b.get("name") or "").lower() and str(b.get("gridId")) in eligible]
+    return sorted(tagged, key=lambda b: (not _is_working(b), not _is_programmable(b)))
+
+
+def _is_working(block: dict[str, Any]) -> bool:
+    return bool(block.get("functional") and block.get("working"))
 
 
 async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
-    """Whether the player can reach the AI core right now, and why not."""
+    """Whether the player can reach the AI core right now, and why not. Of several working cores, the first one
+    the player can reach wins (programmable blocks first)."""
     try:
         listing = await bridge.call("grids.list", {})
         grids = [g for g in (listing or {}).get("grids") or []
@@ -61,33 +68,40 @@ async def check_link(bridge: Bridge, tag: str = DEFAULT_TAG) -> Link:
         tagged = await find_core(bridge, tag, grids)
         if not tagged:
             return Link(False, f"no block named {tag} on your grids")
-        core = tagged[0]
         by_id = {str(g["id"]): g for g in grids}
-        home = by_id.get(str(core.get("gridId")), {})
-        grid_name = home.get("name") or "its grid"
-        if not (core.get("functional") and core.get("working")):
-            return Link(False, f"{tag} on {grid_name} is unpowered or damaged", core, grid_name)
 
-        construct = str(home.get("constructId") or core.get("gridId"))
-        docked = str(home.get("dockedGroupId") or construct)
-        on_grid = {str(core.get("gridId"))} | {i for i, g in by_id.items() if str(g.get("constructId") or i) == construct}
-        attached = on_grid | {i for i, g in by_id.items() if str(g.get("dockedGroupId") or i) == docked}
+        def grid_name(core: dict[str, Any]) -> str:
+            return by_id.get(str(core.get("gridId")), {}).get("name") or "its grid"
+
+        working = [b for b in tagged if _is_working(b)]
+        if not working:
+            core = tagged[0]
+            return Link(False, f"{tag} on {grid_name(core)} is unpowered or damaged", core, grid_name(core))
 
         context = await bridge.call("player.context", {})
         controlled = (context or {}).get("controlled") or {}
-        if controlled.get("gridId") is not None and str(controlled["gridId"]) in attached:
-            return Link(True, f"seated on {controlled.get('gridName') or grid_name}", core, grid_name, "seated")
+        seat = str(controlled["gridId"]) if controlled.get("gridId") is not None else None
+        heard: list[dict[str, Any]] | None = None
+        for core in working:
+            name = grid_name(core)
+            home = by_id.get(str(core.get("gridId")), {})
+            construct = str(home.get("constructId") or core.get("gridId"))
+            docked = str(home.get("dockedGroupId") or construct)
+            on_grid = {str(core.get("gridId"))} | {i for i, g in by_id.items()
+                                                   if str(g.get("constructId") or i) == construct}
+            attached = on_grid | {i for i, g in by_id.items() if str(g.get("dockedGroupId") or i) == docked}
+            if seat is not None and seat in attached:
+                return Link(True, f"seated on {controlled.get('gridName') or name}", core, name, "seated")
 
-        heard = await bridge.call("radio.signals", {})
-        for signal in (heard or {}).get("signals") or []:
-            if signal.get("kind") not in LINK_KINDS or str(signal.get("entityId")) not in on_grid:
-                continue
-            radius, distance = signal.get("radius"), signal.get("distance")
-            if signal.get("direct") and radius and distance is not None and distance > radius:
-                continue
-            via = "antenna" if signal.get("direct") else "relay"
-            return Link(True, f"{via} link to {grid_name}", core, grid_name, via)
-        return Link(False, f"out of antenna range of {grid_name}", core, grid_name)
+            if heard is None:
+                heard = ((await bridge.call("radio.signals", {})) or {}).get("signals") or []
+            # radio.signals lists only what the game relays to the listener; `direct` comes from its receivers.
+            for signal in heard:
+                if signal.get("kind") in LINK_KINDS and str(signal.get("entityId")) in on_grid:
+                    via = "antenna" if signal.get("direct") else "relay"
+                    return Link(True, f"{via} link to {name}", core, name, via)
+        core = working[0]
+        return Link(False, f"out of antenna range of {grid_name(core)}", core, grid_name(core))
     except BridgeError as e:
         return Link(False, f"no link to the game ({e})")
 
@@ -101,14 +115,24 @@ class AiCoreGate:
 
     def __init__(self, bridge: Bridge, tag: str = DEFAULT_TAG, banner: Banner | None = None,
                  static: Callable[[], Awaitable[None]] | None = None,
-                 check: Callable[[Bridge, str], Awaitable[Link]] = check_link):
+                 check: Callable[[Bridge, str], Awaitable[Link]] = check_link,
+                 log: Callable[[str], None] = print):
         self.bridge, self.tag, self.banner, self.static = bridge, tag, banner, static
         self._check = check
+        self.log = log
         self.last: Link | None = None
 
     async def check(self) -> Link:
         self.last = await self._check(self.bridge, self.tag)
         return self.last
+
+    async def _play_static(self) -> None:
+        """Best effort: a missing or unplugged output device mustn't stop the turn (or the runner)."""
+        assert self.static is not None
+        try:
+            await self.static()
+        except Exception as e:
+            self.log(f"! Couldn't play the static: {e}")
 
     async def lost(self, until: Awaitable[Any] | None = None) -> None:
         """Shows COMMS LOST and plays static (when there's a speaker), lasting at least until `until` is done."""
@@ -116,7 +140,7 @@ class AiCoreGate:
             await self.banner.show("lost")
         waits: list[Awaitable[Any]] = []
         if self.static is not None:
-            waits.append(self.static())
+            waits.append(self._play_static())
         if until is not None:
             waits.append(until)
         await asyncio.gather(*waits)
