@@ -13,7 +13,7 @@ import pytest
 
 from se_mcp import ai_core, workers, workers_mcp
 from se_mcp.bridge import Bridge, BridgeError
-from se_mcp.runner import (ClaudeBrain, CommsBanner, Conversation, CrewLink, Runner, StatusHud, Turn, build_parser,
+from se_mcp.runner import (ClaudeBrain, CommsBanner, Conversation, CrewLink, Runner, Turn, build_parser,
                            companion_rules, mcp_config)
 from se_mcp.tools import create_server
 from se_mcp.voice import VoiceCall
@@ -462,7 +462,7 @@ class FakeCall:
     def __init__(self, runner):
         self.runner = runner
         self.ptt = SimpleNamespace(held=False)
-        self.banner = SimpleNamespace(state=None)
+        self.banner = runner.hud  # the runner's one HUD line, as in production
         self.spoken: list[str] = []
 
     channel_idle = VoiceCall.channel_idle
@@ -531,17 +531,18 @@ async def test_news_waits_for_the_core_link_then_is_announced_in_chat():
     assert "Do not start new work." in message
 
 
-async def test_news_waits_while_transmitting_or_the_mic_is_keyed():
+async def test_news_waits_while_answering_or_the_mic_is_keyed():
     async with FakeGame(handlers()) as game:
         runner, brain = martin(game)
         call = FakeCall(runner)
-        call.banner.state = "transmitting"
+        call.banner.enter("answering")
         pool = await completed_pool(runner.bridge)
         task = asyncio.create_task(Announcer(runner, pool, call, poll=0.01).run())
         try:
             await asyncio.sleep(0.1)
             assert brain.asked == []
-            call.banner.state, call.ptt.held = None, True
+            call.banner.leave("answering")
+            call.ptt.held = True  # the HUD says Listening while keyed
             await asyncio.sleep(0.1)
             assert brain.asked == []
             call.ptt.held = False
@@ -601,6 +602,41 @@ async def test_news_that_loses_the_link_mid_wait_stays_queued():
     assert len(brain.asked) == 1 and chats(game) == [("Martin", "Hangar script's in, Captain.")]
 
 
+async def test_voice_news_that_loses_the_link_on_the_last_check_goes_out_once_it_is_back():
+    async with FakeGame(handlers()) as game:
+        runner, brain = martin(game)
+        link = Gate(ok=True)
+        runner.gate = link.gate(runner.bridge)
+        call = VoiceCall(runner, SimpleNamespace(held=False), None, None, None, None, runner.hud)
+        spoken: list[str] = []
+
+        async def speak(text, ready=None):
+            if ready is not None and not await ready():
+                return False
+            spoken.append(text)
+            return True
+
+        call.speak = speak
+        original = runner.link_lost
+        dropped = asyncio.Event()
+
+        async def drops_once():  # the link fails on think()'s own last check, the first time only
+            runner.link_lost = original
+            dropped.set()
+            return ai_core.Link(False, "out of antenna range")
+
+        runner.link_lost = drops_once
+        pool = await completed_pool(runner.bridge)
+        task = asyncio.create_task(Announcer(runner, pool, call, poll=0.01).run())
+        try:
+            await asyncio.wait_for(dropped.wait(), 5)
+            await until(lambda: spoken)
+        finally:
+            task.cancel()
+    assert spoken == ["Hangar script's in, Captain."] and len(brain.asked) == 1
+    assert runner.hud.state == "listening" and runner.gate.statics == []  # never stuck on Thinking; no static
+
+
 async def test_a_blocked_worker_asks_through_martin_with_its_id():
     pool, _ = pool_for(offline_bridge())
     cb = workers.CallbackEvent("blocked", "pilot-2", "dock-job", "pilot", radio="Port or starboard?",
@@ -629,14 +665,19 @@ async def test_voice_announce_honours_echo_chat():
     assert chats(game) == [("Martin", "Done, Captain.")]  # only the echo_chat=True pass
 
 
-def test_channel_idle_ignores_fading_banners():
-    call = SimpleNamespace(ptt=SimpleNamespace(held=False), banner=SimpleNamespace(state=None))
-    for state, idle in ((None, True), ("lost", True), ("error", True), ("open", False), ("thinking", False),
-                        ("transmitting", False)):
-        call.banner.state = state
-        assert VoiceCall.channel_idle(call) is idle
-    call.banner.state, call.ptt.held = None, True
-    assert VoiceCall.channel_idle(call) is False
+def test_channel_idle_ignores_listening_and_the_fading_comms_lost():
+    now = [0.0]
+    call = SimpleNamespace(ptt=SimpleNamespace(held=False), banner=CommsBanner(None, clock=lambda: now[0]))
+    assert VoiceCall.channel_idle(call) and call.banner.wanted() == "listening"
+    call.banner.lost_until = 6  # COMMS LOST fading
+    assert VoiceCall.channel_idle(call) and call.banner.wanted() == "lost"
+    for kind in ("thinking", "answering"):
+        call.banner.enter(kind)
+        assert VoiceCall.channel_idle(call) is False  # busy, even with COMMS LOST on the line
+        call.banner.leave(kind)
+    assert VoiceCall.channel_idle(call)
+    call.ptt.held = True
+    assert VoiceCall.channel_idle(call) is False  # keyed: the line says Listening, the radio isn't free
 
 
 # ---------------------------------------------------------------------------------------------------- runner wiring
@@ -683,11 +724,10 @@ def test_worker_flags_and_no_cap_or_timeout_flags():
             build_parser().parse_args([flag, "3"])
 
 
-def test_status_line_says_what_the_workers_do():
-    hud = StatusHud(Bridge(port=1, token="x"))
-    assert hud.text() == "Suit AI: listening"
-    hud.crew = lambda: "coder-1 running"
-    assert hud.text() == "Suit AI: listening (coder-1 running)"
+def test_the_hud_line_stays_plain_while_workers_run():
+    hud = CommsBanner(Bridge(port=1, token="x"))
+    hud.state = "listening"
+    assert hud.text() == "Listening" and not hasattr(hud, "crew")  # worker status is in list_workers, not the HUD
 
 
 async def test_pool_summary_names_a_single_worker():
@@ -887,7 +927,7 @@ async def test_speech_aborted_before_the_first_audio_plays_and_posts_nothing():
 
         async def synthesize(text):
             ptt.held = True  # the player keys the mic while the speech is generated
-            banner.state = "open"
+            banner.state = "listening"
             return np.zeros(100, dtype=np.float32)
 
         async def play(audio, rate):
@@ -899,7 +939,7 @@ async def test_speech_aborted_before_the_first_audio_plays_and_posts_nothing():
             return call.channel_idle()
 
         spoke = await call.announce({"type": "worker", "source": "voice", "context": {}}, "Done.", ready=ready)
-        assert spoke is False and played == [] and banner.state == "open"  # COMMS OPEN stays up
+        assert spoke is False and played == [] and banner.state == "listening"  # left alone: no Answering
     assert chats(game) == []
 
 
@@ -987,10 +1027,10 @@ async def test_streamed_news_waits_if_the_mic_is_keyed_while_the_device_opens():
         speaking = asyncio.create_task(
             call.announce({"type": "worker", "source": "voice", "context": {}}, "Done.", ready=ready))
         await first_chunk.wait()
-        ptt.held, banner.state = True, "open"  # keyed while the device was still opening
+        ptt.held, banner.state = True, "listening"  # keyed while the device was still opening
         device.opened.set()
         assert await asyncio.wait_for(speaking, 5) is False
-        assert device.writes == [] and device.closed == [False] and banner.state == "open"
+        assert device.writes == [] and device.closed == [False] and banner.state == "listening"
     assert chats(game) == []
 
 
@@ -1094,10 +1134,10 @@ async def test_buffered_news_waits_if_the_mic_is_keyed_while_the_device_opens():
             call.announce({"type": "worker", "source": "voice", "context": {}}, "Done.", ready=ready))
         await synthesized.wait()
         await asyncio.sleep(0.02)  # the device is opening
-        call.ptt.held, call.banner.state = True, "open"
+        call.ptt.held, call.banner.state = True, "listening"
         device.opened.set()
         assert await asyncio.wait_for(speaking, 5) is False
-        assert device.writes == [] and device.closed == [False] and call.banner.state == "open"
+        assert device.writes == [] and device.closed == [False] and call.banner.state == "listening"
     assert chats(game) == []
 
 

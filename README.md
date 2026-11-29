@@ -217,7 +217,7 @@ uv run se-mcp-runner
 
 You'll see `SE-MCP companion: answering '/ai' chat, ...` and then `Connected to the game; listening.`. It's fine to start it before the game: it waits for the game and reconnects if you reload.
 
-In game, a small status line on your HUD shows what the AI is doing: *listening*, *thinking*, the tool it's using, or *couldn't answer*. It disappears about a minute after the runner stops. Type `/ai hello` to check. Stop the runner with Ctrl+C.
+In game, one short line at the top of your HUD shows what the AI is doing: `Listening`, `Thinking` or `Answering` (and, with `--require-ai-core`, `COMMS LOST` when it can't be reached). Errors don't show there; the runner's terminal says what went wrong. The line disappears about a minute after the runner stops. Type `/ai hello` to check. Stop the runner with Ctrl+C.
 
 Options:
 
@@ -251,7 +251,7 @@ To get the reply going sooner, silence at the start and end of your clip is trim
    uv run se-mcp-runner --voice --mic-device "Arctis Nova" --output-device "Sonar - Aux"
    ```
 
-In game, hold **V** (or your `--ptt` key) and speak. The HUD shows a banner across the top: `COMMS OPEN — SPEAK` while the key is down, `HAB AI: THINKING...` (with the tool in use) while it works, and `HAB AI: TRANSMITTING` while it talks. If a voice turn fails (transcription, Claude or speech), a red `HAB AI: NO REPLY — SEE TERMINAL` banner shows for a few seconds and the runner's terminal says why.
+In game, hold **V** (or your `--ptt` key) and speak. The same HUD line says `Listening` while the key is down, `Thinking` while your words are transcribed and the AI works, and `Answering` for the whole spoken reply, then `Listening` again. If a voice turn fails (transcription, Claude or speech), it goes back to `Listening` and the runner's terminal says why (with `--voice-echo-chat`, the in-game chat gets a short notice too).
 
 The key hook is global, so the key also reaches the game and any window you're typing in (V toggles the camera view in Space Engineers by default). Unbind it in the game's controls, or pick a free key: `--ptt f13`, `--ptt ctrl_r`, or a side mouse button with `--ptt mouse4` / `mouse5`.
 
@@ -291,7 +291,7 @@ Each worker is its own headless Claude Code process, started by the runner, with
 - **Questions.** Before something risky (overwriting a script that isn't theirs, docking somewhere new), a worker asks. The companion passes the question on, and your answer goes back to the worker, which carries on where it stopped.
 - **The announcement waits for the radio.** News never talks over you: it waits until you're not holding push-to-talk and nothing is being said. With `--require-ai-core`, workers keep working while you're out of range, and the news waits until the link is back ("While you were out of range, the hangar script compiled"). Several finished jobs are announced one at a time, oldest first.
 - **Stopping the runner** (Ctrl+C) stops every worker's Claude process and turns off the autopilot and flight overrides on any ship a pilot was flying. News that hasn't been announced yet is dropped.
-- The HUD status line shows the workers while the companion is idle: `Martin: listening (hangar-script running)`.
+- Workers don't show on the HUD line; ask the companion ("what are the workers doing?") to hear their status.
 
 Usage counts against your Claude plan per worker, like the companion's own turns. To run the companion on a faster model and keep the workers on Opus: `uv run se-mcp-runner --voice --model sonnet`.
 
@@ -302,7 +302,7 @@ With `--require-ai-core`, the AI is a physical thing in your world rather than a
 1. A **working** block whose name contains `[AI-CORE]` is on a grid you or your faction own. A programmable block is the natural choice; any powered terminal block works.
 2. You are **seated** on that grid (or on a ship docked to it), **or** your suit or ship **hears one of that grid's antennas**, directly or relayed through other antennas you own.
 
-If either fails, Claude isn't asked. You get a red `COMMS LOST — NO LINK TO [AI-CORE]` banner and dead-channel static (with `--voice`), and `/ai` chat gets a `[No signal: ...]` line. Watch events are skipped while the link is down.
+If either fails, Claude isn't asked. The HUD line turns into a red `COMMS LOST — NO LINK TO [AI-CORE]` for a few seconds (then back to `Listening`), with dead-channel static (with `--voice`), and `/ai` chat gets a `[No signal: ...]` line. Watch events are skipped while the link is down.
 
 To set it up:
 - **Build the core:** place a programmable block in your base and rename it, e.g. `Hab AI [AI-CORE]`. Keep it powered and undamaged. Turning it off or grinding it down cuts the AI off.
@@ -321,7 +321,7 @@ To set it up:
 
 - **Nothing happens after `/ai`:** check the runner's terminal. "Waiting for the game" means the plugin isn't reachable (is a world loaded?). If nothing shows up there either, check `chatPrefix` in the settings.
 - **"Couldn't find the claude CLI on PATH":** install Claude Code, open a new terminal, or pass `--claude <path to claude.exe>`.
-- **The HUD says "couldn't answer":** the runner's terminal and `claude-stderr.log` say why. Usually Claude Code isn't logged in, you've hit a usage limit, or an answer took longer than `--timeout`.
+- **The AI goes back to `Listening` without an answer:** the runner's terminal and `claude-stderr.log` say why. Usually Claude Code isn't logged in, you've hit a usage limit, or an answer took longer than `--timeout`.
 
 **Watches:** "tell me when the Red Ship's hydrogen is below 20%" makes it add a watch. A watch re-reads a game value every few seconds and wakes the AI when its test becomes true; the AI decides whether to tell you. Suit oxygen, hydrogen, energy and health warnings are on by default. Stored in `%AppData%\SpaceEngineers\SEMcp\watches.json`.
 

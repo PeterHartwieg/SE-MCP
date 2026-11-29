@@ -12,8 +12,8 @@ from se_mcp.runner import (
     ClaudeBrain,
     Conversation,
     RULES,
+    CommsBanner,
     Runner,
-    StatusHud,
     Turn,
     build_parser,
     chat_lines,
@@ -70,9 +70,9 @@ def handlers() -> dict:
 
 
 def statuses(game: FakeGame) -> list[tuple[str, str]]:
-    """(text, colour) of each status line drawn."""
+    """(text, colour) of each HUD line drawn."""
     return [(e["text"], e["color"]) for m, p in game.calls if m == "overlay.set"
-            for e in p["elements"] if e["id"] == StatusHud.TEXT]
+            for e in p["elements"] if e["id"] == CommsBanner.ID]
 
 
 def chats(game: FakeGame) -> list[tuple[str, str]]:
@@ -91,31 +91,67 @@ async def test_chat_gets_an_answer_with_its_context():
     assert brain.asked[0].startswith("[Context: Engineer is on foot in their suit. Sent from the chat at ")
     assert brain.asked[0].endswith("\nhow much hydrogen?")
     assert chats(game) == [("Suit AI", "Hydrogen is at 80%.")]
-    assert statuses(game) == [("Suit AI: thinking... 0s", StatusHud.COLORS["thinking"]),
-                              ("Suit AI: listening", StatusHud.COLORS["idle"])]
+    assert statuses(game) == [("Thinking", CommsBanner.LABELS["thinking"][1]),
+                              ("Listening", CommsBanner.LABELS["listening"][1])]
 
 
-def test_status_text_shows_the_tool_time_and_queue():
-    now = [100.0]
-    hud = StatusHud(None, clock=lambda: now[0])
-    hud.name, hud.state, hud.started = "SAM-7", "thinking", 100.0
-    now[0] = 104.6
-    assert hud.text() == "SAM-7: thinking... 4s"
-    hud.using("point_ship")
-    hud.waiting = 2
-    assert hud.text() == "SAM-7: point ship... 4s (+2 waiting)" and hud.color() == StatusHud.COLORS["tool"]
-    hud.state, hud.waiting, hud.error_until = "idle", 0, 110
-    assert hud.text() == "SAM-7: couldn't answer" and hud.color() == StatusHud.COLORS["error"]
-    now[0] = 111
-    assert hud.text() == "SAM-7: listening"
+def test_the_hud_has_only_four_plain_states():
+    hud = CommsBanner(None, "[HAB]")
+    assert set(CommsBanner.LABELS) == {"listening", "thinking", "answering", "lost"}
+    for state, text in (("listening", "Listening"), ("thinking", "Thinking"), ("answering", "Answering"),
+                        ("lost", "COMMS LOST — NO LINK TO [HAB]")):
+        hud.state = state
+        assert hud.text() == text
+    with pytest.raises(ValueError):
+        asyncio.run(hud.show("error"))
 
 
-async def test_messages_sent_mid_turn_are_counted_and_answered_in_order():
+async def test_a_failed_turn_goes_back_to_listening_and_shows_no_error():
+    class Broken(FakeBrain):
+        async def ask(self, text, progress=None):
+            raise RuntimeError("claude crashed")
+
+    async with FakeGame(handlers()) as game:
+        await make_runner(game, Broken()).handle(chat("hi"))
+
+    assert [t for t, _ in statuses(game)] == ["Thinking", "Listening"]
+    assert chats(game) == [("Suit AI", "I couldn't answer that: claude crashed")]  # chat replies, as before
+
+
+async def test_the_hud_is_kept_up_and_comms_lost_fades_back_to_listening():
+    now = [0.0]
+    drawn: list[tuple[str, int]] = []
+
+    class Hud(CommsBanner):
+        async def draw(self):
+            self.drawn_at = self.clock()
+            drawn.append((self.text(), self.LOST_TTL if self.state == "lost" else self.TTL))
+
+    hud = Hud(None, clock=lambda: now[0])
+    await hud.tick()
+    assert drawn == []  # nothing shown yet: nothing to keep up
+    await hud.show("listening")
+    now[0] = 10
+    await hud.tick()
+    assert drawn == [("Listening", 75)]
+    now[0] = 26
+    await hud.tick()
+    assert drawn[-1] == ("Listening", 75) and len(drawn) == 2  # redrawn before the ttl runs out
+    await hud.show("lost")
+    now[0] = 30
+    await hud.tick()
+    assert hud.state == "lost"
+    now[0] = 32
+    await hud.tick()
+    assert hud.state == "listening" and drawn[-2:] == [("COMMS LOST — NO LINK TO [AI-CORE]", 6), ("Listening", 75)]
+
+
+async def test_messages_sent_mid_turn_are_answered_in_order():
     sent = [chat("first"), chat("second"), chat("third")]
 
     class SlowBrain(FakeBrain):
         async def ask(self, text, progress=None):
-            await asyncio.sleep(1.3)  # long enough for the status ticker to draw once
+            await asyncio.sleep(1.3)  # long enough for the HUD keeper to tick
             return await super().ask(text, progress)
 
     h = handlers()
@@ -132,8 +168,8 @@ async def test_messages_sent_mid_turn_are_counted_and_answered_in_order():
             await task
 
     assert [a.rsplit("\n", 1)[1] for a in brain.asked] == ["first", "second", "third"]
-    assert any("waiting)" in text for text, _ in statuses(game))
-    assert ("overlay.remove", {"ids": [StatusHud.ICON, StatusHud.TEXT]}) in game.calls
+    assert {text for text, _ in statuses(game)} == {"Listening", "Thinking"}  # no queue counts or timers
+    assert ("overlay.remove", {"ids": [CommsBanner.ID]}) in game.calls
 
 
 async def test_comms_messages_are_answered_in_the_comms_tab():
