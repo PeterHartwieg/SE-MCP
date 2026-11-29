@@ -8,6 +8,7 @@ import pytest
 from se_mcp.bridge import Bridge
 from se_mcp.runner import (
     SILENT,
+    VOICE_TURN_HINT,
     ClaudeBrain,
     Conversation,
     RULES,
@@ -235,6 +236,17 @@ def test_companion_rules_ask_for_short_spoken_replies():
     assert "suit radio" in radio
     assert "talking into a mic" in radio
     assert SILENT in radio
+
+
+def test_voice_turns_get_a_hint_to_skip_tools_on_banter():
+    radio = companion_rules(radio=True)
+    assert "push-to-talk radio are voice turns" in radio and "without calling any tools" in radio
+    assert "voice turns" not in companion_rules()  # /ai chat without --radio is unchanged
+    spoken = context_line(chat("hello there", source="voice"))
+    assert spoken.startswith("[Context: Engineer is on foot in their suit. Sent from push-to-talk radio")
+    assert spoken.endswith(f"{VOICE_TURN_HINT}]") and "no tools" in VOICE_TURN_HINT
+    for source in ("chat", "comms"):  # typed turns keep today's tool use
+        assert "Voice turn" not in context_line(chat("hello there", source=source))
 
 
 def test_spoken_text_strips_markdown_and_lists():

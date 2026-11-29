@@ -45,11 +45,20 @@ RADIO_REPLY_STYLE = (
     "reply in one or two short spoken sentences of plain text, as if talking into a mic. "
     "No markdown, lists, headings, code blocks or stage directions."
 )
+# Push-to-talk turns: every second before the reply is dead air on the radio.
+VOICE_TURN_RULE = (
+    "- Messages sent from push-to-talk radio are voice turns and the player is waiting on the channel. For "
+    "greetings, banter, jokes, thanks or small talk, answer at once in one short spoken sentence without calling "
+    "any tools. Use tools only when they ask for something done in the game or about its current state, and then "
+    "only the ones you need."
+)
+# Added to the [Context: ...] line of each voice turn, so the rule is fresh every time.
+VOICE_TURN_HINT = "Voice turn: one short spoken sentence; no tools unless it needs the game."
 
 
 def companion_rules(radio: bool = False) -> str:
     """Fixed working rules for the companion. `radio=True` tightens them for spoken replies."""
-    style = RADIO_REPLY_STYLE if radio else REPLY_STYLE
+    style = RADIO_REPLY_STYLE + "\n" + VOICE_TURN_RULE if radio else REPLY_STYLE
     return f"""You are the AI companion of a Space Engineers player, living in their suit (and in the ship when they sit
 in one). You talk to them through the in-game chat or the Comms tab of the terminal.
 
@@ -214,10 +223,12 @@ class CommsBanner:
         "thinking": ("HAB AI: THINKING...", "#4FC3F7"),
         "transmitting": ("HAB AI: TRANSMITTING", "#FFB74D"),
         "lost": ("COMMS LOST — NO LINK TO {tag}", "#EF5350"),
+        "error": ("HAB AI: NO REPLY — SEE TERMINAL", "#EF5350"),
     }
-    # Long enough to outlast a slow turn; each state is removed when it ends. The lost banner just fades.
+    # Long enough to outlast a slow turn; each state is removed when it ends. The lost and error banners just fade.
     TTL = 600
     LOST_TTL = 6
+    FADING = ("lost", "error")
 
     def __init__(self, bridge: Bridge, tag: str = ai_core.DEFAULT_TAG, x: float = 0.5, y: float = 0.16):
         self.bridge, self.tag, self.x, self.y = bridge, tag, x, y
@@ -239,7 +250,7 @@ class CommsBanner:
     async def draw(self) -> None:
         if self.state is None:
             return
-        ttl = self.LOST_TTL if self.state == "lost" else self.TTL
+        ttl = self.LOST_TTL if self.state in self.FADING else self.TTL
         await overlay_set(self.bridge, [{
             "id": self.ID, "kind": "text", "text": self.text(), "x": self.x, "y": self.y, "align": "center",
             "scale": 1.3, "color": self.color(), "background": "#000000A0", "ttl": ttl}])
@@ -290,7 +301,8 @@ def context_line(event: dict[str, Any]) -> str:
     source = {"chat": "the chat", "comms": "the Comms tab", "voice": "push-to-talk radio (transcribed speech)"}.get(event.get("source") or "", event.get("source") or "the game")
     when = time.strftime("%H:%M")
     if event.get("type") == "chat":
-        return f"[Context: {where}. Sent from {source} at {when}.]"
+        hint = f" {VOICE_TURN_HINT}" if event.get("source") == "voice" else ""
+        return f"[Context: {where}. Sent from {source} at {when}.{hint}]"
     return f"[Context: {where}. Event at {when}.]"
 
 
@@ -701,11 +713,17 @@ def build_parser() -> argparse.ArgumentParser:
                        help="OpenAI transcription model (default: gpt-4o-mini-transcribe; also whisper-1)")
     voice.add_argument("--tts-provider", choices=("openai", "elevenlabs"), default="openai",
                        help="who speaks the replies (default: openai; elevenlabs needs ELEVENLABS_API_KEY)")
-    voice.add_argument("--tts-voice", help="voice for replies (default: fable on OpenAI, George on ElevenLabs)")
+    voice.add_argument("--tts-voice", help="voice for replies (default: ash on OpenAI, George on ElevenLabs)")
+    voice.add_argument("--tts-instructions",
+                       help="how OpenAI's gpt-4o-mini-tts should act the replies, replacing the built-in "
+                            "lively, dryly witty shipboard-AI delivery")
     voice.add_argument("--tts-model",
                        help="speech model (default: gpt-4o-mini-tts on OpenAI, eleven_multilingual_v2 on ElevenLabs)")
     voice.add_argument("--no-radio-fx", dest="radio_fx", action="store_false",
-                       help="play replies clean, without the radio band-pass and squelch click")
+                       help="play replies clean, without the robotic radio effect and squelch clicks")
+    voice.add_argument("--voice-echo-chat", action="store_true",
+                       help="also post spoken replies (and voice errors) in the in-game chat as subtitles "
+                            "(default: voice and the HUD banner only)")
 
     core = parser.add_argument_group("physical AI core (--require-ai-core)")
     core.add_argument("--require-ai-core", action="store_true",
