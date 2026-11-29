@@ -432,9 +432,11 @@ class WorkerPool:
                     found = {**info["block"], **found, "name": info["block"].get("name")}
             if found and found.get("id"):
                 labels[lock_key("block", str(found["id"]))] = block
-                scope = str(found.get("gridId") or (grid_ids[0] if grid_ids else "") or found["id"])
                 # Aliases for a later lookup that fails: the block's real name, and what it was asked for by
-                # (an id or part of the name), so "*/<name>" from that lookup still finds this lock.
+                # (an id or part of the name), so "*/<name>" from that lookup still finds this lock. Scoped by
+                # the block's own id: two known blocks only clash on block:<id>, so same-named blocks (even on
+                # one grid) stay independent.
+                scope = str(found["id"])
                 for alias in {block, str(found.get("name") or "")} - {""}:
                     labels[lock_key("blockname", f"{scope}/{alias}")] = block
             else:  # unknown which block: conservatively, every block of that name on any grid

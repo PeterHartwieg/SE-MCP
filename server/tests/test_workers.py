@@ -1133,3 +1133,17 @@ async def test_buffered_news_waits_if_the_link_drops_while_the_device_opens():
             task.cancel()
     assert len(device.writes) == 1 and device.closed == [False, True]
     assert chats(game) == [("Martin", "Hangar script's in, Captain.")] and len(brain.asked) == 1
+
+
+# ---------------------------------------------------------------------------------------------------- review fixes, round 4
+
+
+async def test_same_named_blocks_on_one_grid_locked_by_id_do_not_conflict():
+    bridge = HangarBridge()  # block.get calls every block 'Hangar PB' on grid 1
+    pool, _ = pool_for(bridge, make=lambda: JobBrain(hold=asyncio.Event()))
+    assert (await pool.spawn("coder", "First PB.", lock_blocks=["9000001"]))["status"] == "running"
+    assert (await pool.spawn("coder", "Second PB.", lock_blocks=["9000002"]))["status"] == "running"
+    assert "coder-1 holds it" in await pool.spawn("coder", "First again.", lock_blocks=["9000001"])
+    bridge.fail_blocks = True  # a failed name lookup still finds them
+    assert "holds it" in await pool.spawn("coder", "By name.", lock_blocks=["Hangar PB"])
+    await pool.shutdown()
