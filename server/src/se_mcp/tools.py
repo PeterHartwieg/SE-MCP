@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import math
+import os
 import re
 import time
 from typing import Any, Awaitable, Callable
@@ -65,8 +66,45 @@ def _friendly_errors(tool: Callable[..., Awaitable[Any]]) -> Callable[..., Await
     return wrapper
 
 
-def create_server(bridge: Bridge | None = None) -> MCPServer:
+# Methods that only read the game. With SE_MCP_READONLY=1 (the runner's read-only workers), every other method is
+# refused before it reaches the game. An allowlist, so a new write method is refused until it's listed here.
+READ_METHODS = frozenset({
+    "ping", "player.context", "character.status", "environment.get", "environment.bodies", "sun.info",
+    "grids.list", "grid.get", "grid.motion", "blocks.list", "block.get", "block.position", "groups.list",
+    "blockdefs.find", "buildplanner.get", "projector.get", "damage.get", "inventory.get", "inventory.layout",
+    "production.get", "recipes.list", "pb.get", "toolbar.get", "screens.list", "camera.list", "camera.capture",
+    "dock.get", "rc.get", "ship.hud", "sensors.get", "radio.antennas", "radio.signals", "weapons.get",
+    "gps.list", "ore.markers", "surface.scan", "los.check", "path.find", "events.recent", "watch.list",
+    "overlay.list", "mirror.list", "mirror.windows",
+})
+
+
+class ReadonlyBridge:
+    """Wraps a Bridge for a read-only worker: reads pass through, anything that would change the game fails with
+    a `read_only` error the model can act on."""
+
+    def __init__(self, bridge: Bridge):
+        self.inner = bridge
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        if method not in READ_METHODS:
+            raise BridgeError("read_only", f"'{method}' changes the game; this worker is read-only. Report what "
+                                           "should change and let Martin hand it to a write worker.")
+        return await self.inner.call(method, params, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+def readonly_env() -> bool:
+    return os.environ.get("SE_MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def create_server(bridge: Bridge | None = None, readonly: bool | None = None) -> MCPServer:
+    """`readonly` (default: the SE_MCP_READONLY environment variable) refuses every game write."""
     bridge = bridge or Bridge()
+    if readonly_env() if readonly is None else readonly:
+        bridge = ReadonlyBridge(bridge)  # type: ignore[assignment]
     server = MCPServer("space-engineers", instructions=INSTRUCTIONS)
     reminders = notes_mod.Reminders()
 

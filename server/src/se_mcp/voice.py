@@ -947,6 +947,23 @@ class VoiceCall:
             await self.banner.clear()
             return
         self.log(f"< {reply}")
+        await self.deliver(event, reply)
+
+    def channel_idle(self) -> bool:
+        """Nobody is on the radio: the PTT key isn't held and the banner is clear (no open mic, no turn thinking,
+        nothing transmitting). Background announcements (workers.py) wait for this so they never talk over anyone.
+        The lost-comms and error banners only fade out (they're never cleared), so they count as idle."""
+        return not self.ptt.held and self.banner.state in (None, *CommsBanner.FADING)
+
+    async def announce(self, event: dict[str, Any], text: str) -> None:
+        """A message the AI starts itself (a worker's callback): spoken like a reply, with the chat echo only when
+        --voice-echo-chat is on."""
+        reply = spoken_text(text) or text.strip()
+        if reply:
+            await self.deliver(event, reply)
+
+    async def deliver(self, event: dict[str, Any], reply: str) -> None:
+        """Speaks a reply; with --voice-echo-chat, also posts it in chat."""
         if not self.echo_chat:
             await self.speak(reply)
             return
