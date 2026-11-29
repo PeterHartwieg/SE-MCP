@@ -17,9 +17,12 @@ namespace SEMcp.Host
     {
         private const double FrameBudgetMs = 2;
         // A client request still waiting for the game thread after this long is refused instead of run: its caller
-        // gave up long ago, and the runner's lock check (workers.py WRITE_RESERVATION_SECONDS, 30 s) counts on a
-        // write it approved either running by then or never.
+        // gave up long ago.
         private const double StaleRequestSeconds = 25;
+        // A write the runner's lock check approved carries its deadline (wall-clock epoch seconds, same machine):
+        // after it the write is refused, not run, since its reservation there has expired and a worker may hold
+        // the target by now (tools.py NOT_AFTER_PARAM, workers.py _approve). Taken off before dispatch.
+        private const string NotAfterParam = "_notAfter";
 
         private ILoaderContext loader;
         private Config config;
@@ -172,6 +175,13 @@ namespace SEMcp.Host
 
         private Task<JsonNode> Handle(string method, JsonObject parameters, long client)
         {
+            double? notAfter = null;
+            if (parameters != null && parameters.TryGetPropertyValue(NotAfterParam, out var deadline))
+            {
+                parameters.Remove(NotAfterParam);
+                try { notAfter = deadline?.GetValue<double>(); }
+                catch (Exception) { return Task.FromException<JsonNode>(new RpcException(ErrorKind.InvalidParams, $"{NotAfterParam} must be a number")); }
+            }
             switch (method)
             {
                 case "debug.reload":
@@ -192,6 +202,8 @@ namespace SEMcp.Host
             {
                 if (waiting.Elapsed.TotalSeconds > StaleRequestSeconds)
                     throw new RpcException(ErrorKind.Timeout, $"'{method}' waited over {StaleRequestSeconds:0} s for the game and wasn't run");
+                if (notAfter is double limit && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 > limit)
+                    throw new RpcException(ErrorKind.Timeout, $"'{method}' arrived after its write-lock approval expired and wasn't run");
                 return Rpc.ToNode(dispatcher.Dispatch(method, parameters, client));
             });
         }

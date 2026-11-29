@@ -99,6 +99,8 @@ class ReadonlyBridge:
 
 # Bridge errors after which a sent write may still run in the game (it's queued, or the reply was lost).
 UNSETTLED_KINDS = frozenset({"timeout", "disconnected"})
+# Param the plugin takes off every request (HostModule.cs): run it only up to this wall-clock time.
+NOT_AFTER_PARAM = "_notAfter"
 
 
 class CrewGuardBridge:
@@ -138,6 +140,10 @@ class CrewGuardBridge:
         if not verdict.get("ok"):
             raise BridgeError("locked", str(verdict.get("reason") or f"'{method}' refused by a write lock."))
         reservation = verdict.get("reservation")
+        if verdict.get("notAfter") is not None:
+            # The plugin refuses it on the game thread after this (epoch seconds): however long it was delayed
+            # on the way (a reconnect, a busy queue), it can't run once its reservation has expired.
+            params = {**(params or {}), NOT_AFTER_PARAM: verdict["notAfter"]}
         try:
             result = await self.inner.call(method, params, **kwargs)
         except BridgeError as e:

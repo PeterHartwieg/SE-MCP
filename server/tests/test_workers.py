@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ from se_mcp import ai_core, workers, workers_mcp
 from se_mcp.bridge import Bridge, BridgeError
 from se_mcp.runner import (ClaudeBrain, CommsBanner, Conversation, CrewLink, Runner, Turn, build_parser,
                            companion_rules, mcp_config)
-from se_mcp.tools import CrewGuardBridge, create_server
+from se_mcp.tools import NOT_AFTER_PARAM, CrewGuardBridge, create_server
 from se_mcp.voice import VoiceCall
 from se_mcp.workers import Announcer, WorkerBrain, WorkerPool, parse_report
 
@@ -1425,14 +1426,30 @@ async def test_the_guard_holds_its_reservation_until_the_write_has_gone_out():
         await pool.shutdown()
 
 
+G_RED, C_RED, LG_RED, T_ROTOR = "1000000000000013", "1000000000000014", "1000000000000015", "1000000000000031"
+
+
 class GroupGame(LockGame):
-    """Blue's group 'Engines' holds Blue's thruster; Red (1) has a rotor subgrid, Rotor Head (3), while
-    `rotor_on` is "1" (set it to "3" to detach it). `fail` names methods the game doesn't answer."""
+    """Red (1): a thruster, the hangar PB, a gyro, a cockpit and a landing gear; Blue (2): a thruster, in its group
+    'Engines'; Rotor Head (3): a thruster, attached to Red while `rotor_on` is "1" (set "3" to detach it).
+    `listed` hides grids from grids.list (range, ownership) while grid.get still has the whole construct.
+    `fail` names methods the game doesn't answer; `pause` holds typed blocks.list lookups until it's set."""
+
+    TYPES = {T_RED: "Thrust", PB_RED: "MyProgrammableBlock", G_RED: "Gyro", C_RED: "Cockpit", LG_RED: "LandingGear",
+             T_BLUE: "Thrust", T_ROTOR: "Thrust"}
+    GRID = {T_RED: "1", PB_RED: "1", G_RED: "1", C_RED: "1", LG_RED: "1", T_BLUE: "2", T_ROTOR: "3"}
 
     def __init__(self):
         super().__init__()
         self.rotor_on = "1"
+        self.listed = {"1", "2", "3"}
         self.fail: set[str] = set()
+        self.pause: asyncio.Event | None = None
+
+    def construct(self, grid_id: str) -> list[str]:
+        if grid_id == "2":
+            return ["2"]
+        return ["1", "3"] if self.rotor_on == "1" else [grid_id]
 
     async def call(self, method, params=None, **kwargs):
         params = params or {}
@@ -1441,13 +1458,22 @@ class GroupGame(LockGame):
             raise BridgeError("timeout", "the game is busy")
         if method == "grids.list":
             self.calls.append((method, params))
-            return {"grids": [{"id": "1", "name": "Red", "constructId": "1"},
-                              {"id": "2", "name": "Blue", "constructId": "2"},
-                              {"id": "3", "name": "Rotor Head", "constructId": self.rotor_on}]}
+            rows = [{"id": "1", "name": "Red"}, {"id": "2", "name": "Blue"}, {"id": "3", "name": "Rotor Head"}]
+            return {"grids": [g for g in rows if g["id"] in self.listed]}
+        if method == "grid.get":
+            self.calls.append((method, params))
+            return {"grids": [{"id": g} for g in self.construct(str(params["gridId"]))]}
         if method == "groups.list":
             self.calls.append((method, params))
             groups = {"2": [{"name": "Engines", "blocks": [{"id": T_BLUE, "name": "Thruster"}]}]}
             return {"groups": groups.get(str(params.get("gridId")), [])}
+        if method == "blocks.list" and params.get("type") and params.get("type") != "RemoteControl":
+            self.calls.append((method, params))
+            if self.pause is not None:
+                await self.pause.wait()
+            grids = self.construct(str(params["gridId"]))
+            return {"blocks": [{"id": b, "name": t, "gridId": self.GRID[b]} for b, t in self.TYPES.items()
+                               if self.GRID[b] in grids and params["type"].lower() in t.lower()]}
         return await super().call(method, params, **kwargs)
 
 
@@ -1525,7 +1551,7 @@ async def test_a_write_whose_targets_cannot_be_looked_up_is_refused_while_locks_
     game.fail = {"groups.list"}
     refused = await pool.check_write("main", "block.action", {"gridId": "2", "group": "Engines", "action": "x"})
     assert refused["ok"] is False and "couldn't work out" in refused["reason"]
-    game.fail = {"grids.list"}
+    game.fail = {"grid.get"}
     refused = await pool.check_write("main", "flight.set", {"gridId": "2", "release": True})
     assert refused["ok"] is False and "couldn't work out" in refused["reason"]
     game.fail = set()
@@ -1583,3 +1609,101 @@ def test_the_plugin_refuses_requests_older_than_a_reservation():
     host = (Path(__file__).parents[2] / "plugin" / "SEMcp.Host" / "HostModule.cs").read_text(encoding="utf-8")
     limit = float(host.split("StaleRequestSeconds = ", 1)[1].split(";", 1)[0])
     assert limit + 2 < workers.WRITE_RESERVATION_SECONDS
+
+
+async def test_a_block_lock_taken_while_a_ship_wide_write_is_being_checked_still_refuses_it():
+    hold = asyncio.Event()
+    game = GroupGame()
+    pool, _ = pool_for(game, make=lambda: JobBrain(hold=hold))
+    await pool.spawn("coder", "Tune Blue's thruster.", lock_blocks=[T_BLUE])  # an unrelated lock, so Red is checked
+    game.pause = asyncio.Event()
+    checking = asyncio.create_task(pool.check_write("main", "flight.set", {"gridId": "1", "release": True}))
+    await until(lambda: any(m == "blocks.list" and p.get("type") for m, p in game.calls))
+    # While the lookup is held up, a worker takes Red's thruster (no reservation exists yet to wait for).
+    started = await asyncio.wait_for(pool.spawn("coder", "Tune Red's thruster.", lock_blocks=[T_RED]), 2)
+    assert started["id"] == "coder-2" and not checking.done()
+    pause, game.pause = game.pause, None
+    pause.set()  # then the lookup finishes
+    refused = await asyncio.wait_for(checking, 2)
+    assert refused["ok"] is False and "coder-2" in refused["reason"]  # keys came from the game, not the locks
+    hold.set()
+    await pool.shutdown()
+
+
+async def test_a_locked_subgrid_left_out_of_grids_list_still_blocks_a_ship_wide_write():
+    hold = asyncio.Event()
+    game = GroupGame()
+    pool, _ = pool_for(game, make=lambda: JobBrain(hold=hold))
+    await pool.spawn("pilot", "Spin the rotor head.", lock_grids=["Rotor Head"])
+    await pool.spawn("coder", "Tune the rotor head's thruster.", lock_blocks=[T_ROTOR], access="write")
+    game.listed = {"1", "2"}  # out of grids.list range now, still on Red's mechanical group
+    refused = await pool.check_write("main", "flight.set", {"gridId": "1", "release": True})
+    assert refused["ok"] is False
+    hold.set()
+    await pool.shutdown()
+
+
+async def test_an_unrelated_pb_lock_leaves_dampeners_thrusters_and_gear_alone():
+    hold = asyncio.Event()
+    pool, _ = pool_for(GroupGame(), make=lambda: JobBrain(hold=hold))
+    await pool.spawn("coder", "Write the hangar script.", lock_blocks=[PB_RED])
+    for method, params in (("flight.set", {"gridId": "1", "dampeners": False}),
+                           ("flight.set", {"gridId": "1", "thrustersOn": True}),
+                           ("flight.set", {"gridId": "1", "release": True}),
+                           ("dock.gear", {"gridId": "1", "action": "unlock"})):
+        assert (await pool.check_write("main", method, params))["ok"], (method, params)
+    assert (await pool.check_write("main", "pb.set_code", {"blockId": PB_RED, "code": "x"}))["ok"] is False
+    hold.set()
+    await pool.shutdown()
+
+
+async def test_ship_wide_writes_check_only_the_kinds_they_set():
+    hold = asyncio.Event()
+    pool, _ = pool_for(GroupGame(), make=lambda: JobBrain(hold=hold))
+
+    async def allowed(method, params) -> bool:
+        verdict = await pool.check_write("main", method, params)
+        if verdict["ok"]:
+            pool.write_done(verdict["reservation"])  # it went out: a later lock needn't wait for it
+        return verdict["ok"]
+
+    await pool.spawn("coder", "Tune Red's thruster.", lock_blocks=[T_RED])
+    assert not await allowed("flight.set", {"gridId": "1", "thrustersOn": False})
+    assert await allowed("flight.set", {"gridId": "1", "dampeners": True})
+    assert await allowed("dock.gear", {"gridId": "1", "action": "lock"})
+    await pool.spawn("coder", "Fix the gear.", lock_blocks=[LG_RED])
+    assert not await allowed("dock.gear", {"gridId": "1", "action": "lock"})
+    await pool.spawn("coder", "Fix the cockpit.", lock_blocks=[C_RED])
+    assert not await allowed("flight.set", {"gridId": "1", "dampeners": True})
+    hold.set()
+    await pool.shutdown()
+
+
+async def test_an_approved_write_carries_its_deadline_to_the_plugin():
+    """The plugin refuses an approved write after `_notAfter` (HostModule.cs), so one delayed before it was queued
+    (a reconnect) or left queued after its caller timed out can't run once its reservation has expired."""
+    hold = asyncio.Event()
+    pool, _ = pool_for(LockGame(), make=lambda: JobBrain(hold=hold))
+    await pool.start()
+    seen: list[dict] = []
+
+    class Game:
+        async def call(self, method, params=None, **kwargs):
+            seen.append(dict(params or {}))
+            raise BridgeError("timeout", "queued behind a busy game")
+
+    try:
+        before = time.time()
+        with pytest.raises(BridgeError):
+            await CrewGuardBridge(Game(), pool.url, pool.main_token).call("pb.set_code", {"blockId": PB_RED})
+        not_after = seen[0].pop(NOT_AFTER_PARAM)
+        assert seen == [{"blockId": PB_RED}]
+        [(_, expires)] = pool._writes.values()
+        # Refused in the game before the reservation here runs out, measured from approval, not from arrival.
+        assert before < not_after < before + workers.WRITE_RESERVATION_SECONDS - 1
+        assert not_after <= time.time() + (expires - pool.clock())
+    finally:
+        hold.set()
+        await pool.shutdown()
+    host = (Path(__file__).parents[2] / "plugin" / "SEMcp.Host" / "HostModule.cs").read_text(encoding="utf-8")
+    assert f'NotAfterParam = "{NOT_AFTER_PARAM}"' in host
