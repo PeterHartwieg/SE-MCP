@@ -560,7 +560,7 @@ async def test_the_call_loop_survives_errors_and_cleans_up():
         await call.ptt.presses.put(True)
         await call.ptt.presses.put(True)
         for _ in range(100):
-            if len(logged) >= 2:
+            if logged.count("! Voice: TTS down") >= 2:
                 break
             await asyncio.sleep(0.02)
         task.cancel()
