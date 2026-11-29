@@ -223,15 +223,18 @@ Options:
 
 | Option | Default | What it does |
 |---|---|---|
-| `--model <name>` | Claude Code's default | Which Claude model answers, e.g. `--model haiku` for faster, cheaper replies or `--model opus` for harder jobs |
+| `--model <name>` | `opus` | Which Claude model answers, e.g. `--model haiku` for faster, cheaper replies or `--model sonnet` |
+| `--effort <level>` | `medium` | Claude Code reasoning effort, passed as `--effort` to the `claude` CLI: `low`, `medium`, `high`, `xhigh`, or `max` |
+| `--idle-reset-hours <hours>` | `0` | Hours of quiet before starting a fresh conversation. `0` keeps one session across play sessions and relies on Claude Code's auto-compaction. Pass `3` to restore the old 3-hour idle reset |
+| `--radio` | off | Ask for 1-2 spoken radio-style sentences and flatten markdown or lists in replies, ready for voice playback |
 | `--timeout <seconds>` | `600` | How long one answer may take before it gives up |
 | `--claude <path>` | `claude` on PATH | Path to the Claude Code program if it isn't on PATH |
 
 ### What it can and can't do
 
 - It has this project's game tools only. Claude Code's own tools (files, shell, web) are switched off, so it can't touch your PC. Its game tools are approved in advance, so it doesn't stop to ask permission. The plugin's settings still apply: `readOnly`, `allowWeapons` and the rest.
-- It keeps one conversation going and starts a new one after 3 hours of quiet, or when you type `/ai reset`.
-- It's told to keep replies short and ask before risky actions; personalities can't remove those rules.
+- It keeps one conversation going across play sessions (Claude Code auto-compacts when the context fills up). Type `/ai reset` to start a new one, or pass `--idle-reset-hours 3` to expire a session after 3 hours of quiet.
+- It's told to keep replies to one or two short spoken sentences and ask before risky actions; personalities can't remove those rules. Pass `--radio` for tighter radio-callout replies, and to strip markdown before the text is posted.
 - Its files live in `%AppData%\SpaceEngineers\SEMcp\runner\`: the personality, conversation id, and `claude-stderr.log`, which records errors from the Claude process. Set `SE_MCP_RUNNER_DIR` to move them.
 
 ### If it doesn't answer

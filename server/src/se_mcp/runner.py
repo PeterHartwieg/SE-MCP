@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -29,16 +30,31 @@ CHAT_LINE_CHARS = 300
 RESET_WORDS = {"reset", "new", "forget"}
 # What the AI answers when an event isn't worth bothering the player about.
 SILENT = "SILENT"
+# Values accepted by `claude --effort` (Claude Code 2.1.x).
+EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max")
 
 # Fixed rules, kept out of SOUL.md so a personality edit can't remove them.
-RULES = f"""You are the AI companion of a Space Engineers player, living in their suit (and in the ship when they sit
+REPLY_STYLE = (
+    "- They read your reply in a small chat box while playing, and may also hear it spoken: "
+    "one or two short spoken sentences of plain text. No markdown, lists, headings or code blocks."
+)
+RADIO_REPLY_STYLE = (
+    "- They hear you over a short-range suit radio (and may also read a short chat line): "
+    "reply in one or two short spoken sentences of plain text, as if talking into a mic. "
+    "No markdown, lists, headings, code blocks or stage directions."
+)
+
+
+def companion_rules(radio: bool = False) -> str:
+    """Fixed working rules for the companion. `radio=True` tightens them for spoken replies."""
+    style = RADIO_REPLY_STYLE if radio else REPLY_STYLE
+    return f"""You are the AI companion of a Space Engineers player, living in their suit (and in the ship when they sit
 in one). You talk to them through the in-game chat or the Comms tab of the terminal.
 
 Every message starts with a [Context: ...] line saying where the player is and where the message came from.
 
 How to reply:
-- They read your reply in a small chat box while playing: one to three short sentences of plain text. No markdown,
-  lists, headings or code blocks.
+{style}
 - Do what they ask with the space-engineers tools, then say briefly what you did or found. Don't narrate tool calls.
 - If something is risky (weapons, moving a ship near structures, dumping or deleting items), say what you would do
   and ask first, unless they clearly told you to go ahead.
@@ -52,6 +68,48 @@ How to reply:
 [Event] messages are not from the player: a watch fired. Decide whether it's worth telling them. If it is, write the
 message for them. If not (it's harmless, or you already told them), answer exactly {SILENT}. In creative mode the
 player can't suffocate, starve or run out of fuel, so stay {SILENT} about suit oxygen, energy and hydrogen there."""
+
+
+RULES = companion_rules()
+
+
+def spoken_text(text: str) -> str:
+    """Flatten a reply into plain spoken sentences, stripping markdown and list markers."""
+    text = text.replace("\r", "").strip()
+    if not text:
+        return text
+    text = re.sub(r"```[\w+-]*\n?(.*?)```", r"\1", text, flags=re.DOTALL)
+    parts: list[str] = []
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        line = re.sub(r"^[-*+]\s+", "", line)
+        line = re.sub(r"^\d+[.)]\s+", "", line)
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
+        line = re.sub(r"__(.+?)__", r"\1", line)
+        line = re.sub(r"(?<![*\w])\*(?!\s)(.+?)(?<!\s)\*(?![*\w])", r"\1", line)
+        line = re.sub(r"`([^`]+)`", r"\1", line)
+        parts.append(line)
+    return " ".join(parts).strip()
+
+
+def idle_reset_seconds(hours: float) -> float:
+    """Hours of inactivity before a fresh session. 0 means never auto-reset."""
+    if hours < 0:
+        raise ValueError("idle reset hours must be 0 or greater")
+    return hours * 3600 if hours > 0 else 0.0
+
+
+def _idle_reset_hours(value: str) -> float:
+    try:
+        hours = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be a number") from e
+    if hours < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return hours
 
 
 @dataclass
@@ -196,8 +254,9 @@ class Conversation:
     path: Path
     session_id: str | None = None
     last_at: float = 0.0
-    # A long gap starts a fresh conversation instead of dragging in an old one.
-    idle_reset_seconds: float = 3 * 3600
+    # 0 means the session is kept across play sessions (Claude Code auto-compacts instead).
+    # A value > 0 starts a fresh conversation after that many seconds of quiet.
+    idle_reset_seconds: float = 0.0
     clock: Callable[[], float] = field(default=time.time)
 
     def load(self) -> Conversation:
@@ -209,7 +268,8 @@ class Conversation:
         return self
 
     def current(self) -> str | None:
-        if self.session_id and self.clock() - self.last_at > self.idle_reset_seconds:
+        if (self.session_id and self.idle_reset_seconds > 0
+                and self.clock() - self.last_at > self.idle_reset_seconds):
             self.session_id = None
         return self.session_id
 
@@ -224,13 +284,15 @@ class Conversation:
 
 class Runner:
     def __init__(self, bridge: Bridge, brain: Brain, log: Callable[[str], None] = print,
-                 soul: Callable[[], str] = companion.read_soul, status: StatusHud | None = None):
+                 soul: Callable[[], str] = companion.read_soul, status: StatusHud | None = None,
+                 radio: bool = False):
         self.bridge = bridge
         self.brain = brain
         self.log = log
         self.soul = soul
         self.status = status or StatusHud(bridge)
         self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.radio = radio
 
     async def think(self, event: dict[str, Any], text: str) -> Turn:
         """Ask the brain while the HUD shows it working: elapsed seconds, the tool in use, messages waiting."""
@@ -255,6 +317,8 @@ class Runner:
             await self.status.idle(failed)
 
     async def reply(self, event: dict[str, Any], text: str) -> None:
+        if self.radio:
+            text = spoken_text(text) or text
         ai = ai_name(event, self.soul())
         if event.get("source") == "comms":
             await self.bridge.call("comms.post", {"text": text, "sender": ai})
@@ -372,13 +436,16 @@ class ClaudeBrain:
     changes."""
 
     def __init__(self, claude: str, directory: Path, conversation: Conversation, model: str | None = None,
-                 timeout: float = 600, log: Callable[[str], None] = print):
+                 timeout: float = 600, log: Callable[[str], None] = print, effort: str | None = "medium",
+                 radio: bool = False):
         self.claude = claude
         self.directory = directory
         self.conversation = conversation
         self.model = model
         self.timeout = timeout
         self.log = log
+        self.effort = effort
+        self.radio = radio
         self.config = mcp_config(directory)
         self.process: asyncio.subprocess.Process | None = None
         self.soul_stamp: float | None = None
@@ -395,19 +462,25 @@ class ClaudeBrain:
         """The MCP server code (tools, soul presets) changed since this Claude process started it."""
         return code_stamp() != self.code_stamp
 
-    async def _start(self) -> asyncio.subprocess.Process:
-        soul = companion.read_soul()
-        self.soul_stamp = companion.soul_path().stat().st_mtime
-        self.code_stamp = code_stamp()
-        system = f"{RULES}\n\n# Your soul (SOUL.md)\n\n{soul}"
+    def cli_args(self, session: str | None, system: str) -> list[str]:
+        """The `claude` command line for one headless companion process."""
         args = [self.claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--mcp-config", str(self.config), "--strict-mcp-config", "--tools", "",
                 "--allowedTools", "mcp__space-engineers", "--append-system-prompt", system]
         if self.model:
             args += ["--model", self.model]
-        session = self.conversation.current()
+        if self.effort:
+            args += ["--effort", self.effort]
         if session:
             args += ["--resume", session]
+        return args
+
+    async def _start(self) -> asyncio.subprocess.Process:
+        soul = companion.read_soul()
+        self.soul_stamp = companion.soul_path().stat().st_mtime
+        self.code_stamp = code_stamp()
+        system = f"{companion_rules(self.radio)}\n\n# Your soul (SOUL.md)\n\n{soul}"
+        args = self.cli_args(self.conversation.current(), system)
         # Headless turns otherwise start before the MCP server connects, with no game tools at all.
         env = {**os.environ, "MCP_CONNECTION_NONBLOCKING": "false"}
         # A file rather than a pipe, so a chatty stderr nobody reads can't stall the process.
@@ -415,6 +488,7 @@ class ClaudeBrain:
             self.process = await asyncio.create_subprocess_exec(
                 *args, cwd=self.directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=stderr, limit=16 * 1024 * 1024)
+        session = self.conversation.current()
         self.log(f"(Claude started{', resuming the conversation' if session else ''})")
         return self.process
 
@@ -483,12 +557,25 @@ class ClaudeBrain:
             return ""
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="se-mcp-runner", description=__doc__.splitlines()[0])
     parser.add_argument("--claude", default=shutil.which("claude"), help="path to the claude CLI")
-    parser.add_argument("--model", help="model for the companion (default: Claude Code's default)")
+    parser.add_argument("--model", default="opus", help="model for the companion (default: opus)")
+    parser.add_argument("--effort", choices=EFFORT_CHOICES, default="medium",
+                        help="Claude Code reasoning effort, passed as --effort to claude "
+                             f"(default: medium; choices: {', '.join(EFFORT_CHOICES)})")
+    parser.add_argument("--idle-reset-hours", type=_idle_reset_hours, default=0,
+                        help="hours of quiet before starting a fresh conversation "
+                             "(default: 0, never; rely on Claude Code auto-compaction). "
+                             "Pass 3 to restore the old 3-hour idle reset")
+    parser.add_argument("--radio", action="store_true",
+                        help="ask for 1-2 spoken radio-style sentences and flatten markdown in replies")
     parser.add_argument("--timeout", type=float, default=600, help="seconds one answer may take")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
     if not args.claude:
         sys.exit("Couldn't find the claude CLI on PATH; pass --claude <path>.")
 
@@ -497,12 +584,20 @@ def main() -> None:
 
     directory = runner_dir()
     companion.read_soul()
-    conversation = Conversation(directory / "conversation.json").load()
-    brain = ClaudeBrain(args.claude, directory, conversation, args.model, args.timeout, log)
-    print(f"SE-MCP companion: answering '/ai' chat, the Comms tab and watches with {args.claude}.\n"
-          f"Personality: {companion.soul_path()}. Ctrl+C to stop.", flush=True)
+    conversation = Conversation(
+        directory / "conversation.json",
+        idle_reset_seconds=idle_reset_seconds(args.idle_reset_hours),
+    ).load()
+    brain = ClaudeBrain(args.claude, directory, conversation, args.model, args.timeout, log,
+                        effort=args.effort, radio=args.radio)
+    idle = ("No idle session reset." if args.idle_reset_hours <= 0
+            else f"Idle reset after {args.idle_reset_hours:g} hours.")
+    radio = ", radio replies" if args.radio else ""
+    print(f"SE-MCP companion: answering '/ai' chat, the Comms tab and watches with {args.claude} "
+          f"(model {args.model}, effort {args.effort}{radio}).\n"
+          f"Personality: {companion.soul_path()}. {idle} Ctrl+C to stop.", flush=True)
     try:
-        asyncio.run(Runner(Bridge(), brain, log).run())
+        asyncio.run(Runner(Bridge(), brain, log, radio=args.radio).run())
     except KeyboardInterrupt:
         pass
 

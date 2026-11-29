@@ -3,8 +3,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 
+import pytest
+
 from se_mcp.bridge import Bridge
-from se_mcp.runner import SILENT, Conversation, Runner, StatusHud, Turn, chat_lines, context_line, event_message
+from se_mcp.runner import (
+    SILENT,
+    ClaudeBrain,
+    Conversation,
+    RULES,
+    Runner,
+    StatusHud,
+    Turn,
+    build_parser,
+    chat_lines,
+    companion_rules,
+    context_line,
+    event_message,
+    idle_reset_seconds,
+    spoken_text,
+)
 
 from .fake_bridge import TOKEN, FakeGame, default_handlers
 
@@ -39,8 +56,8 @@ class FakeBrain:
         self.resets += 1
 
 
-def make_runner(game: FakeGame, brain: FakeBrain, soul: str = SOUL) -> Runner:
-    return Runner(Bridge(port=game.port, token=TOKEN), brain, log=lambda _: None, soul=lambda: soul)
+def make_runner(game: FakeGame, brain: FakeBrain, soul: str = SOUL, radio: bool = False) -> Runner:
+    return Runner(Bridge(port=game.port, token=TOKEN), brain, log=lambda _: None, soul=lambda: soul, radio=radio)
 
 
 def handlers() -> dict:
@@ -187,6 +204,14 @@ def test_idle_conversation_expires(tmp_path):
     assert Conversation(tmp_path / "c.json").load().session_id == "new"
 
 
+def test_idle_conversation_never_expires_when_reset_is_disabled(tmp_path):
+    now = [10_000.0]
+    conversation = Conversation(tmp_path / "c.json", session_id="keep", last_at=0, clock=lambda: now[0])
+    assert conversation.idle_reset_seconds == 0
+    now[0] += 10 * 3600
+    assert conversation.current() == "keep"
+
+
 def test_context_lines():
     assert "on foot in their suit. Sent from the chat" in context_line(chat("x"))
     assert "Event at" in context_line(watch_event())
@@ -200,3 +225,75 @@ def test_long_replies_split_between_words():
     assert " ".join(lines).split() == ["word"] * 100
     assert chat_lines("one\n\ntwo") == ["one", "two"]
     assert chat_lines("") == ["(no answer)"]
+
+
+def test_companion_rules_ask_for_short_spoken_replies():
+    assert RULES == companion_rules()
+    assert "one or two short spoken sentences" in companion_rules()
+    assert "No markdown, lists, headings or code blocks." in companion_rules()
+    radio = companion_rules(radio=True)
+    assert "suit radio" in radio
+    assert "talking into a mic" in radio
+    assert SILENT in radio
+
+
+def test_spoken_text_strips_markdown_and_lists():
+    assert spoken_text("**Oxygen** is at `12%`.\n- Top up soon.") == "Oxygen is at 12%. Top up soon."
+    assert spoken_text("# Status\n1. Batteries are fine.") == "Status Batteries are fine."
+    assert spoken_text("Suit O2 is 94%, battery at 62%.") == "Suit O2 is 94%, battery at 62%."
+    assert spoken_text("") == ""
+
+
+def test_idle_reset_seconds_helper():
+    assert idle_reset_seconds(0) == 0
+    assert idle_reset_seconds(3) == 3 * 3600
+    assert idle_reset_seconds(0.5) == 1800
+    with pytest.raises(ValueError):
+        idle_reset_seconds(-1)
+
+
+def test_parser_defaults_and_flags():
+    args = build_parser().parse_args([])
+    assert args.model == "opus"
+    assert args.effort == "medium"
+    assert args.idle_reset_hours == 0
+    assert args.radio is False
+    args = build_parser().parse_args(["--effort", "high", "--idle-reset-hours", "3", "--radio", "--model", "sonnet"])
+    assert args.effort == "high"
+    assert args.idle_reset_hours == 3
+    assert args.radio is True
+    assert args.model == "sonnet"
+    assert idle_reset_seconds(args.idle_reset_hours) == 3 * 3600
+
+
+def test_parser_rejects_unknown_effort_and_negative_idle_reset():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--effort", "turbo"])
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--idle-reset-hours", "-1"])
+
+
+def test_claude_cli_args_include_effort_model_and_resume(tmp_path):
+    conversation = Conversation(tmp_path / "c.json")
+    brain = ClaudeBrain("claude", tmp_path, conversation, model="opus", effort="medium", radio=True)
+    args = brain.cli_args(session="abc", system="rules here")
+    assert args[0] == "claude"
+    assert args[args.index("--effort") + 1] == "medium"
+    assert args[args.index("--model") + 1] == "opus"
+    assert args[args.index("--resume") + 1] == "abc"
+    assert args[args.index("--append-system-prompt") + 1] == "rules here"
+    assert "--mcp-config" in args
+    assert brain.radio is True
+
+
+async def test_radio_mode_flattens_markdown_replies():
+    brain = FakeBrain("**Oxygen** is at 12%.\n- Top up soon.")
+    async with FakeGame(handlers()) as game:
+        await make_runner(game, brain, radio=True).handle(chat("status"))
+    assert chats(game) == [("Suit AI", "Oxygen is at 12%. Top up soon.")]
+
+
+async def test_radio_mode_still_stays_quiet_about_silent_events():
+    async with FakeGame(handlers()) as game:
+        await make_runner(game, FakeBrain(SILENT + "."), radio=True).handle(watch_event())
+    assert chats(game) == []
