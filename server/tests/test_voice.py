@@ -973,6 +973,55 @@ async def test_key_down_reopens_the_stream_off_the_event_loop():
     assert threads and loop_thread not in threads
 
 
+def test_a_failed_key_down_reopen_is_retried_at_the_next_press():
+    sd = FakeSD()
+    rec = voice.Recorder(sd=sd, clock=lambda: 100.0)
+    rec.open()  # no callback yet: timestamp support unknown, so key-down reopens
+    real = sd.InputStream
+    sd.InputStream = lambda **kw: (_ for _ in ()).throw(OSError("device busy"))
+    with pytest.raises(OSError):
+        rec.start(since=100.0)
+    rec.stop()
+    assert rec.stream is None
+    sd.InputStream = real  # the device is back
+    rec.start(since=99.0)
+    assert len(sd.streams) == 2 and sd.streams[-1].active
+    sd.streams[-1].callback(np.full((50, 1), 0.5, dtype=np.float32), 50,
+                            SimpleNamespace(currentTime=5.5, inputBufferAdcTime=5.45), None)
+    assert len(rec.stop()) == 50
+
+
+async def test_shutdown_waits_for_a_key_down_reopen_in_progress():
+    sd = FakeSD()
+    rec = voice.Recorder(sd=sd)
+    rec.untimed = True
+    entered, resume = threading.Event(), threading.Event()
+    real = sd.InputStream
+
+    def slow_stream(**kw):
+        if len(sd.streams) == 1:  # the key-down reopen: the driver is slow
+            entered.set()
+            resume.wait(5)
+        return real(**kw)
+
+    sd.InputStream = slow_stream
+    async with FakeGame(handlers()) as game:
+        call = make_call(game, recorder=rec)
+        call.ptt = FakePtt()
+        task = asyncio.create_task(call.run())
+        while not sd.streams:
+            await asyncio.sleep(0.01)
+        await call.ptt.presses.put(True)
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()  # shutdown waits for the worker instead of closing under it
+        resume.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert len(sd.streams) == 2 and not any(s.active for s in sd.streams) and rec.stream is None
+
+
 async def test_two_queued_taps_are_each_judged_by_their_own_key_up():
     ptt = voice.PushToTalk("v")
     ptt._loop = asyncio.get_running_loop()

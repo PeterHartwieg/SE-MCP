@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import io
 import os
 import threading
@@ -220,6 +221,7 @@ class Recorder:
         self.untimed = False  # the input gave no capture timestamps
         self.timed = False  # the input gave capture timestamps
         self._generation = 0  # callbacks from a stream closed since are ignored
+        self._reopen = False  # a key-down reopen hasn't got a fresh stream running yet: retry at the next press
 
 
     def open(self) -> None:
@@ -290,10 +292,13 @@ class Recorder:
         """Run at key-down, before start(). The frame clock only bounds capture times from above: with every
         buffer delivered late, one that filled before the press would pass for one after it. So an untimed
         stream, or one that hasn't delivered a timestamped buffer yet, is reopened: a fresh stream can't hold
-        pre-press audio. Blocks for the stream stop/start, so the call loop runs it in a worker thread."""
-        if self.untimed or (self.stream is not None and not self.timed):
+        pre-press audio. Blocks for the stream stop/start, so the call loop runs it in a worker thread. A reopen
+        that fails stays pending, so the next press tries the device again."""
+        if self._reopen or self.untimed or (self.stream is not None and not self.timed):
+            self._reopen = True
             self.close()
             self.open()
+            self._reopen = False
 
     def start(self, since: float | None = None, prepare: bool = True) -> None:
         """Starts keeping audio; `since` (the physical key-down) drops anything captured before it.
@@ -530,6 +535,21 @@ class ElevenLabsSpeaker:
 
 # ---------------------------------------------------------------------------------------------------- the call
 
+async def _finish_in_thread(fn: Callable[[], Any]) -> Any:
+    """fn() in a worker thread. If we're cancelled meanwhile, waits for the worker before re-raising, so the
+    caller's cleanup (closing the recorder at shutdown) doesn't race a stream the worker is still opening."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        if not work.cancelled():
+            work.exception()  # retrieved: the cancellation is what propagates
+        raise
+
+
 class VoiceCall:
     """PTT -> record -> (link check) -> transcribe -> one turn of the runner's conversation -> speak the reply."""
 
@@ -584,7 +604,7 @@ class VoiceCall:
         if pressed is None:
             pressed = time.monotonic()
         # Reopening an untimed stream waits on the driver (~0.1-0.3 s on MME): keep it off the event loop.
-        await asyncio.to_thread(self.recorder.prepare)
+        await _finish_in_thread(self.recorder.prepare)
         self.recorder.start(since=pressed, prepare=False)
         release = asyncio.ensure_future(self._record_until_release())
         try:
