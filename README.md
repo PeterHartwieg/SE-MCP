@@ -270,6 +270,7 @@ The key hook is global, so the key also reaches the game and any window you're t
 | `--tts-voice <name>` | `onyx` / ElevenLabs "George" | The voice: an OpenAI voice name (`onyx`, `ash`, `fable`, `verse`, ...), or an ElevenLabs voice id |
 | `--tts-instructions <text>` | crisp, dry ship's AI | How OpenAI's `gpt-4o-mini-tts` acts the replies (tone, pacing, accent). Replaces the built-in delivery notes; ignored by `tts-1` models and ElevenLabs |
 | `--tts-model <name>` | per provider | The speech model, e.g. `eleven_flash_v2_5` for lower latency on ElevenLabs |
+| `--tts-speed <rate>` | provider pace | Speaking rate for replies, 1.0 is normal, e.g. `0.88` for a little slower. ElevenLabs takes 0.7–1.2, OpenAI 0.25–4.0; a value outside the active provider's range stops startup with an error |
 | `--no-radio-fx` | radio FX on | Play replies clean (no sheen, no chirps). The effect is a wide 150–6000 Hz band with a gentle 2–5 kHz presence lift and light soft drive, a short resonant metallic comb blended under the dry voice and a faint ring-mod shimmer for the synthetic ship-AI sound, and a short, quiet comms chirp at the open and close of each reply. It runs chunk by chunk, so it doesn't delay streamed playback |
 | `--voice-echo-chat` | off | Also post spoken replies (and voice error notices) in the in-game chat, as subtitles or a written transcript |
 

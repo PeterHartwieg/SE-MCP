@@ -44,19 +44,24 @@ def test_voice_options_default_off_and_keep_the_session_defaults():
     assert (args.ptt, args.stt_model, args.tts_provider, args.radio_fx) == ("v", "gpt-4o-mini-transcribe", "openai", True)
     assert args.ai_core_tag == "[AI-CORE]" and args.mic_device is None and args.output_device is None
     assert args.tts_voice is None and args.tts_instructions is None and not args.voice_echo_chat
+    assert args.tts_speed is None
 
 
 def test_voice_options_parse():
     args = build_parser().parse_args([
         "--voice", "--ptt", "mouse4", "--mic-device", "3", "--output-device", "Sonar - Aux", "--stt-model",
         "whisper-1", "--tts-provider", "elevenlabs", "--tts-voice", "abc", "--no-radio-fx", "--require-ai-core",
-        "--ai-core-tag", "[HAB]", "--tts-instructions", "Sound like a toaster.", "--voice-echo-chat"])
+        "--ai-core-tag", "[HAB]", "--tts-instructions", "Sound like a toaster.", "--voice-echo-chat",
+        "--tts-speed", "0.88"])
     assert args.voice and args.require_ai_core and not args.radio_fx
     assert args.tts_instructions == "Sound like a toaster." and args.voice_echo_chat
     assert (args.ptt, args.mic_device, args.output_device, args.stt_model) == ("mouse4", "3", "Sonar - Aux", "whisper-1")
     assert (args.tts_provider, args.tts_voice, args.ai_core_tag) == ("elevenlabs", "abc", "[HAB]")
+    assert args.tts_speed == 0.88
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--tts-provider", "nope"])
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--tts-speed", "slow"])
 
 
 # ------------------------------------------------------------------------------------------- devices
@@ -294,7 +299,9 @@ async def test_openai_tts_acts_the_part_and_returns_pcm():
     assert len(audio) == 2400 and np.allclose(audio, 0x1000 / 32768)
     client.calls.clear()
     await voice.OpenAISpeaker(client, "tts-1", "onyx").synthesize("x")
-    assert "instructions" not in client.calls[0][1]
+    assert "instructions" not in client.calls[0][1] and "speed" not in client.calls[0][1]
+    assert "speed" not in voice.OpenAISpeaker(client)._params("x")
+    assert voice.OpenAISpeaker(client, speed=0.88)._params("x")["speed"] == 0.88
 
 
 async def test_elevenlabs_hook_posts_to_the_tts_api():
@@ -306,13 +313,17 @@ async def test_elevenlabs_hook_posts_to_the_tts_api():
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     audio = await voice.ElevenLabsSpeaker("test-key", http=http).synthesize("Copy that.")
+    await voice.ElevenLabsSpeaker("test-key", http=http, speed=0.88).synthesize("Copy that.")
     await http.aclose()
-    request, = seen
+    request, slower = seen
     assert request.url.path == "/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb"
     assert request.url.params["output_format"] == "pcm_24000" and request.headers["xi-api-key"] == "test-key"
     body = json.loads(request.content)
     assert body["text"] == "Copy that." and body["model_id"] == "eleven_multilingual_v2"
+    assert body["voice_settings"] == {"stability": 0.6, "similarity_boost": 0.8, "style": 0.15}
     assert len(audio) == 10
+    assert json.loads(slower.content)["voice_settings"] == {"stability": 0.6, "similarity_boost": 0.8, "style": 0.15,
+                                                             "speed": 0.88}
 
 
 def runner_for(bridge=None, brain=None) -> Runner:
@@ -330,6 +341,7 @@ def test_build_call_routes_providers_and_needs_keys():
     assert call.stt.model == "gpt-4o-mini-transcribe" and call.radio_effect
     assert call.player.device == 2 and call.recorder.device == 0 and call.ptt.target == "v"
     assert "gpt-4o-mini-tts/onyx" in call.describe() and "no chat echo" in call.describe()
+    assert "speed" not in call.describe() and call.tts.speed is None
     assert call.tts.voice == "onyx" and call.tts.instructions == voice.VOICE_INSTRUCTIONS and not call.echo_chat
     call = voice.build_call(parse(["--voice", "--tts-voice", "ash", "--tts-instructions", "Deadpan robot.",
                                    "--voice-echo-chat", "--no-radio-fx"]), runner_for(), banner,
@@ -345,6 +357,18 @@ def test_build_call_routes_providers_and_needs_keys():
                             env={"OPENAI_API_KEY": "sk-test", "ELEVENLABS_API_KEY": "el-test"}, sd=FakeSD())
     assert isinstance(call.tts, voice.ElevenLabsSpeaker) and call.tts.voice == "v1"
     assert call.stt.model == "whisper-1" and not call.radio_effect
+    call = voice.build_call(parse(["--voice", "--tts-provider", "elevenlabs", "--tts-voice", "v1", "--no-radio-fx",
+                                   "--tts-speed", "0.88"]), runner_for(), banner,
+                            env={"OPENAI_API_KEY": "sk-test", "ELEVENLABS_API_KEY": "el-test"}, sd=FakeSD())
+    assert call.tts.speed == 0.88
+    assert "voice eleven_multilingual_v2/v1, speed 0.88, no radio FX" in call.describe()
+    call = voice.build_call(parse(["--voice", "--tts-speed", "0.88"]), runner_for(), banner,
+                            env={"OPENAI_API_KEY": "sk-test"}, sd=FakeSD())
+    assert isinstance(call.tts, voice.OpenAISpeaker) and call.tts.speed == 0.88 and "speed 0.88" in call.describe()
+    for provider, speed in (("elevenlabs", "1.5"), ("elevenlabs", "0"), ("openai", "5"), ("openai", "0")):
+        with pytest.raises(voice.VoiceSetupError, match="--tts-speed"):
+            voice.build_call(parse(["--voice", "--tts-provider", provider, "--tts-speed", speed]), runner_for(),
+                             banner, env={"OPENAI_API_KEY": "sk-test", "ELEVENLABS_API_KEY": "el-test"}, sd=FakeSD())
     with pytest.raises(voice.VoiceSetupError, match="--ptt"):
         voice.build_call(parse(["--voice", "--ptt", "bogus_key"]), runner_for(), banner,
                          env={"OPENAI_API_KEY": "sk-test"}, sd=FakeSD())
