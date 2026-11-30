@@ -886,6 +886,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "crisp, dry ship-AI delivery")
     voice.add_argument("--tts-model",
                        help="speech model (default: gpt-4o-mini-tts on OpenAI, eleven_multilingual_v2 on ElevenLabs)")
+    voice.add_argument("--tts-speed", type=float,
+                       help="speaking rate for replies, 1.0 is normal (default: the provider's own pace; "
+                            "ElevenLabs 0.7-1.2, OpenAI 0.25-4.0)")
     voice.add_argument("--no-radio-fx", dest="radio_fx", action="store_false",
                        help="play replies clean, without the robotic radio effect and squelch clicks")
     voice.add_argument("--voice-echo-chat", action="store_true",

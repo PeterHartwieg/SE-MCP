@@ -36,6 +36,8 @@ TTS_DEFAULTS = {
     "openai": ("gpt-4o-mini-tts", "onyx"),
     "elevenlabs": ("eleven_multilingual_v2", "JBFqnCBsd6RMkjVDRZzb"),  # "George", a premade British voice
 }
+# --tts-speed: the speaking rates each provider accepts (1.0 is normal pace).
+TTS_SPEED_RANGES = {"openai": (0.25, 4.0), "elevenlabs": (0.7, 1.2)}
 ELEVENLABS_URL = "https://api.elevenlabs.io"
 
 # How the reply is acted (gpt-4o-mini-tts `instructions`; --tts-instructions replaces it).
@@ -877,13 +879,16 @@ class OpenAISpeaker:
     rate = TTS_RATE
 
     def __init__(self, client: Any, model: str = TTS_DEFAULTS["openai"][0], voice: str = TTS_DEFAULTS["openai"][1],
-                 instructions: str = VOICE_INSTRUCTIONS):
+                 instructions: str = VOICE_INSTRUCTIONS, speed: float | None = None):
         self.client, self.model, self.voice, self.instructions = client, model, voice, instructions
+        self.speed = speed  # None: OpenAI's normal pace, and no speed in the request
 
     def _params(self, text: str) -> dict[str, Any]:
         params: dict[str, Any] = {"model": self.model, "voice": self.voice, "input": text, "response_format": "pcm"}
         if self.instructions and not self.model.startswith("tts-1"):  # the older tts-1 models take no acting notes
             params["instructions"] = self.instructions
+        if self.speed is not None:
+            params["speed"] = self.speed
         return params
 
     async def synthesize(self, text: str) -> np.ndarray:
@@ -907,18 +912,23 @@ class ElevenLabsSpeaker:
     rate = TTS_RATE
 
     def __init__(self, api_key: str, model: str = TTS_DEFAULTS["elevenlabs"][0],
-                 voice: str = TTS_DEFAULTS["elevenlabs"][1], http: Any = None, base_url: str = ELEVENLABS_URL):
+                 voice: str = TTS_DEFAULTS["elevenlabs"][1], http: Any = None, base_url: str = ELEVENLABS_URL,
+                 speed: float | None = None):
         import httpx
         self.api_key, self.model, self.voice, self.base_url = api_key, model, voice, base_url
+        # None: the voice's normal pace. Set, it goes in voice_settings, which overrides a dashboard default.
+        self.speed = speed
         self.http = http or httpx.AsyncClient(timeout=60)
 
     async def synthesize(self, text: str) -> np.ndarray:
+        # Steady and level, a little character: the same calm shipboard AI.
+        settings: dict[str, Any] = {"stability": 0.6, "similarity_boost": 0.8, "style": 0.15}
+        if self.speed is not None:
+            settings["speed"] = self.speed
         response = await self.http.post(
             f"{self.base_url}/v1/text-to-speech/{self.voice}", params={"output_format": f"pcm_{self.rate}"},
             headers={"xi-api-key": self.api_key, "accept": "audio/pcm"},
-            json={"text": text, "model_id": self.model,
-                  # Steady and level, a little character: the same calm shipboard AI.
-                  "voice_settings": {"stability": 0.6, "similarity_boost": 0.8, "style": 0.15}})
+            json={"text": text, "model_id": self.model, "voice_settings": settings})
         response.raise_for_status()
         return pcm16_to_float(response.content)
 
@@ -963,6 +973,9 @@ class VoiceCall:
     def describe(self) -> str:
         stt = getattr(self.stt, "model", "?")
         tts = f"{getattr(self.tts, 'model', '?')}/{getattr(self.tts, 'voice', '?')}"
+        speed = getattr(self.tts, "speed", None)
+        if speed is not None:
+            tts += f", speed {speed:g}"
         fx = "radio FX" if self.radio_effect else "no radio FX"
         chat = "replies also in chat" if self.echo_chat else "no chat echo"
         return f"speech-to-text {stt}, voice {tts}, {fx}, {chat}"
@@ -1291,14 +1304,20 @@ def build_call(args: argparse.Namespace, runner: Runner, banner: CommsBanner,
     out = resolve_device(args.output_device, "output", sd)
     model, voice = TTS_DEFAULTS[args.tts_provider]
     model, voice = args.tts_model or model, args.tts_voice or voice
+    speed = getattr(args, "tts_speed", None)
+    if speed is not None:
+        low, high = TTS_SPEED_RANGES[args.tts_provider]
+        if not low <= speed <= high:
+            raise VoiceSetupError(f"--tts-speed {speed:g} is outside {args.tts_provider}'s range "
+                                  f"of {low:g} to {high:g}.")
     tts: Speaker
     if args.tts_provider == "elevenlabs":
         eleven = env.get("ELEVENLABS_API_KEY")
         if not eleven:
             raise VoiceSetupError("--tts-provider elevenlabs needs ELEVENLABS_API_KEY set in the environment.")
-        tts = ElevenLabsSpeaker(eleven, model, voice)
+        tts = ElevenLabsSpeaker(eleven, model, voice, speed=speed)
     else:
-        tts = OpenAISpeaker(openai_client, model, voice, args.tts_instructions or VOICE_INSTRUCTIONS)
+        tts = OpenAISpeaker(openai_client, model, voice, args.tts_instructions or VOICE_INSTRUCTIONS, speed=speed)
     stt = OpenAITranscriber(openai_client, args.stt_model)
     return VoiceCall(runner, ptt, Recorder(mic, sd), Player(out, sd), stt, tts, banner,
                      radio_effect=args.radio_fx, log=log, echo_chat=args.voice_echo_chat)
