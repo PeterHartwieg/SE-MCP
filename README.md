@@ -237,7 +237,7 @@ Options:
 
 ### Voice calls
 
-With `--voice` you talk to the AI over a push-to-talk radio. Hold the key, speak, let go: OpenAI transcribes the clip, the transcript goes into the **same** conversation as `/ai` chat (same session, same game tools), and the reply is spoken back by a lively, dryly witty shipboard AI (OpenAI's `ash` voice) through a robotic radio filter. Voice replies stay on the radio: they aren't posted in the chat box unless you pass `--voice-echo-chat`. Typed `/ai` chat and the Comms tab still answer in writing. `--voice` turns on `--radio` replies; the model, effort and session settings stay as above.
+With `--voice` you talk to the AI over a push-to-talk radio. Hold the key, speak, let go: OpenAI transcribes the clip, the transcript goes into the **same** conversation as `/ai` chat (same session, same game tools), and the reply is spoken back by a crisp, dryly witty ship's AI (OpenAI's `onyx` voice) through a clean synthetic comms effect. Voice replies stay on the radio: they aren't posted in the chat box unless you pass `--voice-echo-chat`. Typed `/ai` chat and the Comms tab still answer in writing. `--voice` turns on `--radio` replies; the model, effort and session settings stay as above.
 
 To get the reply going sooner, silence at the start and end of your clip is trimmed before it's uploaded for transcription (a hold with nothing said is ignored like a tap). Voice turns tell the AI to answer greetings and banter in one short sentence without calling game tools. OpenAI speech is streamed: playback starts on the first chunk of audio while the rest is still being generated. ElevenLabs replies play once the whole clip has arrived.
 
@@ -267,10 +267,10 @@ The key hook is global, so the key also reaches the game and any window you're t
 | `--list-audio-devices` | | Print input and output devices and exit |
 | `--stt-model <name>` | `gpt-4o-mini-transcribe` | OpenAI transcription model; `whisper-1` works too |
 | `--tts-provider <name>` | `openai` | `openai` (`gpt-4o-mini-tts`) or `elevenlabs` (needs `ELEVENLABS_API_KEY`; transcription still uses OpenAI) |
-| `--tts-voice <name>` | `ash` / ElevenLabs "George" | The voice: an OpenAI voice name (`ash`, `fable`, `onyx`, `verse`, ...), or an ElevenLabs voice id |
+| `--tts-voice <name>` | `onyx` / ElevenLabs "George" | The voice: an OpenAI voice name (`onyx`, `ash`, `fable`, `verse`, ...), or an ElevenLabs voice id |
 | `--tts-instructions <text>` | lively, dryly witty shipboard AI | How OpenAI's `gpt-4o-mini-tts` acts the replies (tone, pacing, accent). Replaces the built-in delivery notes; ignored by `tts-1` models and ElevenLabs |
 | `--tts-model <name>` | per provider | The speech model, e.g. `eleven_flash_v2_5` for lower latency on ElevenLabs |
-| `--no-radio-fx` | radio FX on | Play replies clean. The effect is a 300–3400 Hz radio band-pass with light drive and hiss, a short metallic comb resonance and a faint ring-mod shimmer for the synthetic AI sound, and squelch clicks. It runs chunk by chunk, so it doesn't delay streamed playback |
+| `--no-radio-fx` | radio FX on | Play replies clean (no sheen, no chirps). The effect is a wide 150–6000 Hz band with a gentle 2–5 kHz presence lift and light soft drive, a short resonant metallic comb blended under the dry voice and a faint ring-mod shimmer for the synthetic ship-AI sound, and a short, quiet comms chirp at the open and close of each reply. It runs chunk by chunk, so it doesn't delay streamed playback |
 | `--voice-echo-chat` | off | Also post spoken replies (and voice error notices) in the in-game chat, as subtitles or a written transcript |
 
 OpenAI bills transcription and speech per use on your API account; this is separate from the Claude plan that does the thinking.
@@ -317,6 +317,7 @@ To set it up:
 ### What it can and can't do
 
 - It has this project's game tools only, plus the crew tools for its workers. Claude Code's own tools (files, shell, web) are switched off, for the workers too, so it can't touch your PC. Its game tools are approved in advance, so it doesn't stop to ask permission. The plugin's settings still apply: `readOnly`, `allowWeapons` and the rest.
+- It pre-warms its Claude process (and the game and crew MCP servers) in the background as soon as the game bridge first answers, so the first chat or voice turn doesn't wait for a cold start. No message is sent; if the warm-up fails, the first turn starts Claude as before. Workers still start only when Martin spawns one.
 - It keeps one conversation going across play sessions (Claude Code auto-compacts when the context fills up). Type `/ai reset` to start a new one, or pass `--idle-reset-hours 3` to expire a session after 3 hours of quiet.
 - It's told to keep replies to one or two short spoken sentences and ask before risky actions; personalities can't remove those rules. Pass `--radio` for tighter radio-callout replies, and to strip markdown before the text is posted.
 - Its files live in `%AppData%\SpaceEngineers\SEMcp\runner\`: the personality, conversation id, and `claude-stderr.log`, which records errors from the Claude process. Set `SE_MCP_RUNNER_DIR` to move them. The system prompt is handed to Claude in a file (`--append-system-prompt-file`, removed when the process stops), so a long personality hits no command-line limit. If Claude reports a different model than `--model` asked for, the terminal warns that its flags didn't arrive.

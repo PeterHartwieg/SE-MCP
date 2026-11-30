@@ -398,6 +398,8 @@ class Runner:
         self.gate = gate
         # One turn at a time across chat, events and voice, so they share the conversation in order.
         self.turn_lock = asyncio.Lock()
+        # The background start of the brain's process, kicked off once the game bridge first answers.
+        self.warm_task: asyncio.Task[None] | None = None
 
     async def think(self, event: dict[str, Any], text: str, progress: Progress | None = None) -> Turn:
         """Ask the brain while the HUD says Thinking. `progress` is told each tool's name (not shown).
@@ -490,16 +492,34 @@ class Runner:
         self.log(f"< {reply}")
         await self.reply(event, reply)
 
-    async def poll_once(self) -> list[dict[str, Any]]:
-        result = await self.bridge.call("events.poll", {"waitMs": POLL_WAIT_MS}, timeout=POLL_WAIT_MS / 1000 + 10)
+    async def poll_once(self, wait_ms: int = POLL_WAIT_MS) -> list[dict[str, Any]]:
+        result = await self.bridge.call("events.poll", {"waitMs": wait_ms}, timeout=wait_ms / 1000 + 10)
         return list((result or {}).get("events") or [])
 
+    async def warm_brain(self) -> None:
+        """Starts the brain's process (Claude and its MCP servers) ahead of the first turn, if it can. Best effort:
+        a failure is logged by the brain, and the first turn starts it as before."""
+        warm = getattr(self.brain, "warm", None)
+        if warm is None:
+            return
+        try:
+            await warm()
+        except Exception as e:
+            self.log(f"! Couldn't pre-warm Claude: {e}")
+
+    def _connected(self) -> None:
+        """The game bridge answered: from now on the game tools can connect, so warm the brain (once)."""
+        if self.warm_task is None:
+            self.warm_task = asyncio.create_task(self.warm_brain())
+
     async def poll_forever(self) -> None:
-        """Keeps collecting events while a turn runs, so they queue up in order."""
+        """Keeps collecting events while a turn runs, so they queue up in order. Until the game first answers it
+        polls without waiting, so the brain's warm-up starts as soon as the bridge is up."""
         waiting = False
         while True:
             try:
-                events = await self.poll_once()
+                events = await self.poll_once(POLL_WAIT_MS if self.warm_task is not None else 0)
+                self._connected()
                 if waiting:
                     self.log("Connected to the game; listening.")
                     await self.hud.draw()
@@ -533,7 +553,7 @@ class Runner:
                 except BridgeError as e:
                     self.log(f"! Couldn't reply in game: {e}")
         finally:
-            for task in tasks:
+            for task in tasks + ([self.warm_task] if self.warm_task else []):
                 task.cancel()
             await self.hud.clear()
 
@@ -736,6 +756,25 @@ class ClaudeBrain:
             return True
         return False
 
+    async def warm(self) -> bool:
+        """Starts the process ahead of the first turn, so it doesn't wait on Claude and its MCP servers. No turn is
+        sent. Under the turn lock, so a turn asked meanwhile waits for this start instead of making a second one.
+        Best effort: on failure it's logged and the process left unset, so the next ask() starts it again."""
+        async with self.lock:
+            if self.process is not None and self.process.returncode is None:
+                return True
+            self.log("(Pre-warming Claude and its MCP servers...)")
+            try:
+                if self.process is not None:  # it died: clear it away first
+                    await self._stop()
+                await self._start()
+            except Exception as e:
+                self.log(f"! Pre-warm failed, Claude starts with the first turn instead: {e}")
+                with contextlib.suppress(Exception):
+                    await self._stop()
+                return False
+            return True
+
     async def ask(self, text: str, progress: Progress | None = None) -> Turn:
         async with self.lock:
             if self.process is not None and (self.process.returncode is not None or self._soul_changed()
@@ -829,7 +868,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="OpenAI transcription model (default: gpt-4o-mini-transcribe; also whisper-1)")
     voice.add_argument("--tts-provider", choices=("openai", "elevenlabs"), default="openai",
                        help="who speaks the replies (default: openai; elevenlabs needs ELEVENLABS_API_KEY)")
-    voice.add_argument("--tts-voice", help="voice for replies (default: ash on OpenAI, George on ElevenLabs)")
+    voice.add_argument("--tts-voice", help="voice for replies (default: onyx on OpenAI, George on ElevenLabs)")
     voice.add_argument("--tts-instructions",
                        help="how OpenAI's gpt-4o-mini-tts should act the replies, replacing the built-in "
                             "lively, dryly witty shipboard-AI delivery")

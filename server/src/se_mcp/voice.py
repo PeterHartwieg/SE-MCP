@@ -33,20 +33,20 @@ TTS_RATE = 24000  # both providers' raw PCM output: 16-bit mono at 24 kHz
 DEFAULT_STT_MODEL = "gpt-4o-mini-transcribe"
 TTS_DEFAULTS = {
     # provider: (model, voice)
-    "openai": ("gpt-4o-mini-tts", "ash"),
+    "openai": ("gpt-4o-mini-tts", "onyx"),
     "elevenlabs": ("eleven_multilingual_v2", "JBFqnCBsd6RMkjVDRZzb"),  # "George", a premade British voice
 }
 ELEVENLABS_URL = "https://api.elevenlabs.io"
 
 # How the reply is acted (gpt-4o-mini-tts `instructions`; --tts-instructions replaces it).
 VOICE_INSTRUCTIONS = (
-    "Voice: the habitat's shipboard AI, talking to its engineer over a Mars habitat radio link: lively, "
-    "dryly witty and quick, with a crisp synthetic precision. "
-    "Delivery: expressive and animated, never monotone. Real pitch movement within each sentence, lift on "
-    "questions, lean on the key word, and land the punchline with a beat of comedic timing. "
-    "Tone: confident, a little smug, affectionate; deadpan jokes delivered with a wink, never a cartoon robot "
-    "and never theatrical. "
-    "Pacing: brisk and conversational, a short pause before the wry bit; urgent and clipped when something "
+    "Voice: the ship's onboard AI, speaking to its engineer through the suit comms: a poised, articulate synthetic "
+    "intelligence, calm and precise, with a dry wit kept just under the surface. "
+    "Delivery: clean, crisp diction, every consonant placed; poised and exact, with controlled pitch movement "
+    "that lifts on questions and leans slightly on the key figure or word. Composed and quietly confident, never casual, "
+    "never chatty or animated, but never flat or a cartoon robot either. "
+    "Tone: dry, understated, faintly amused; humour delivered deadpan, with a beat of timing before it. "
+    "Pacing: steady and deliberate, short clean pauses between ideas; clipped and urgent only when something "
     "is actually wrong."
 )
 # Helps transcription with the game's vocabulary.
@@ -107,7 +107,13 @@ def resample(samples: np.ndarray, source: int, target: int) -> np.ndarray:
     return np.interp(positions, np.arange(len(samples)), samples).astype(np.float32)
 
 
-def band_pass(samples: np.ndarray, rate: int, low: float = 300.0, high: float = 3400.0, edge: float = 120.0) -> np.ndarray:
+# The AI voice's band: full-bodied speech up to ~6 kHz for crisp consonants, without the 3.4 kHz radio squash.
+VOICE_LOW = 150.0
+VOICE_HIGH = 6000.0
+
+
+def band_pass(samples: np.ndarray, rate: int, low: float = VOICE_LOW, high: float = VOICE_HIGH,
+              edge: float = 120.0) -> np.ndarray:
     """Keeps `low`..`high` Hz with soft (raised-cosine) edges `edge` Hz wide. FFT-based: cheap for a few seconds."""
     if len(samples) == 0:
         return samples.astype(np.float32)
@@ -122,17 +128,35 @@ def band_pass(samples: np.ndarray, rate: int, low: float = 300.0, high: float = 
     return np.fft.irfft(spectrum * gain, n=len(samples)).astype(np.float32)
 
 
-def squelch_click(rate: int, seconds: float = 0.03, level: float = 0.18, seed: int | None = None) -> np.ndarray:
-    """A short, quiet burst of band-limited noise with a fast decay: the 'kchk' of a radio keying."""
+def squelch_click(rate: int, seconds: float = 0.012, level: float = 0.05, seed: int | None = None) -> np.ndarray:
+    """A tiny, quiet, crisp tick of band-limited noise with a fast decay: a channel keying, under the chirp."""
     rng = np.random.default_rng(seed)
     n = max(1, int(rate * seconds))
-    burst = rng.uniform(-1, 1, n).astype(np.float32) * np.exp(-np.linspace(0, 6, n)).astype(np.float32)
-    burst = band_pass(burst, rate, 800, 3400, 200)
+    burst = rng.uniform(-1, 1, n).astype(np.float32) * np.exp(-np.linspace(0, 8, n)).astype(np.float32)
+    burst = band_pass(burst, rate, 1500, min(VOICE_HIGH, rate / 2 - 200), 200)
     peak = float(np.max(np.abs(burst))) or 1.0
     return burst / peak * level
 
 
-def band_pass_taps(rate: int, low: float = 300.0, high: float = 3400.0, count: int = 257) -> np.ndarray:
+def comms_chirp(rate: int, rising: bool = True, seconds: float = 0.07, level: float = 0.14,
+                seed: int | None = None) -> np.ndarray:
+    """The sci-fi comms chirp at a transmission's open (rising) or close (falling): a short, clean sine glide
+    with a soft upper harmonic and a smooth envelope, over a tiny keying tick."""
+    n = max(2, int(rate * seconds))
+    low, high = 1300.0, 2100.0
+    freq = np.linspace(low, high, n) if rising else np.linspace(high, low, n)
+    phase = 2 * np.pi * np.cumsum(freq) / rate
+    tone = np.sin(phase) + 0.25 * np.sin(2 * phase)
+    envelope = np.sin(np.pi * np.arange(n) / (n - 1)) ** 2  # raised cosine: no click at either end
+    chirp = (tone * envelope / 1.25 * level).astype(np.float32)
+    tick = squelch_click(rate, seed=seed)[:n // 2]
+    lead = min(int(rate * 0.004), n // 4)  # inside the envelope, so the chirp itself starts and ends at zero
+    at = lead if rising else max(0, n - lead - len(tick))
+    chirp[at:at + len(tick)] += tick
+    return np.clip(chirp, -level, level).astype(np.float32)
+
+
+def band_pass_taps(rate: int, low: float = VOICE_LOW, high: float = VOICE_HIGH, count: int = 257) -> np.ndarray:
     """A linear-phase (Blackman-windowed sinc) FIR band-pass, for filtering a stream chunk by chunk."""
     n = np.arange(count) - (count - 1) / 2
     lowpass = lambda cut: 2 * cut / rate * np.sinc(2 * cut / rate * n)  # noqa: E731
@@ -160,30 +184,34 @@ class StreamFilter:
 
 
 class RadioFX:
-    """The radio voice, streamable: feed TTS chunks to process() as they arrive and play each result at once.
-    A short metallic comb resonance and a little ring-mod shimmer give it the synthetic AI sheen; the 300-3400 Hz
-    band-pass, soft drive (compression) and hiss make it a radio; start() and finish() are the squelch clicks."""
+    """The ship-AI voice, streamable: feed TTS chunks to process() as they arrive and play each result at once.
+    A short resonant metallic comb blended under the dry voice and a faint ring-mod shimmer give it the synthetic
+    sheen; a wide 150-6000 Hz band with a gentle presence lift (2-5 kHz) keeps it crisp, and light soft drive
+    holds the level. start() and finish() are the clean comms chirps. All state (filter history, comb delay line,
+    shimmer phase) carries across chunks, so however the stream is cut the output is the same, with no seams."""
 
-    COMB_SECONDS = 0.008  # metallic resonance (~125 Hz comb)
-    COMB_FEEDBACK = 0.35
-    SHIMMER_HZ = 95.0  # ring-mod carrier
-    SHIMMER_WET = 0.12
-    DRIVE = 2.0
+    COMB_SECONDS = 0.0045  # metallic resonance (~220 Hz comb)
+    COMB_FEEDBACK = 0.45
+    COMB_WET = 0.35  # the comb blended under the dry voice: a sheen, not a tunnel
+    SHIMMER_HZ = 110.0  # ring-mod carrier
+    SHIMMER_WET = 0.09
+    PRESENCE = 0.3  # extra gain on 2-5 kHz (about +2 dB): clarity, not harshness
+    DRIVE = 1.3
     LEVEL = 0.8
-    HISS = 0.004
 
     def __init__(self, rate: int, seed: int | None = None):
         self.rate, self.seed = rate, seed
-        self._rng = np.random.default_rng(seed)
-        self._voice = StreamFilter(band_pass_taps(rate))
-        self._hiss = StreamFilter(band_pass_taps(rate))
+        high = min(VOICE_HIGH, rate / 2 - 300)
+        taps = band_pass_taps(rate, VOICE_LOW, high) + self.PRESENCE * band_pass_taps(rate, 2000, min(5000, high))
+        self._voice = StreamFilter(taps.astype(np.float32))
         self._delay = max(1, int(round(rate * self.COMB_SECONDS)))
         self._comb = np.zeros(self._delay, dtype=np.float32)  # the comb's last `delay` outputs
         self._phase = 0  # samples since the start, for the shimmer carrier
 
     def start(self) -> np.ndarray:
-        """The opening squelch click and a breath of open channel."""
-        return np.concatenate([squelch_click(self.rate, seed=self.seed), np.zeros(int(self.rate * 0.04), np.float32)])
+        """The opening chirp and a breath of open channel."""
+        chirp = comms_chirp(self.rate, rising=True, seed=self.seed)
+        return np.concatenate([chirp, np.zeros(int(self.rate * 0.03), np.float32)])
 
     def _comb_filter(self, x: np.ndarray) -> np.ndarray:
         """y[n] = x[n] + g * y[n - delay], a segment of at most `delay` samples at a time (vectorised)."""
@@ -199,21 +227,21 @@ class RadioFX:
         x = np.asarray(chunk, dtype=np.float32)
         if len(x) == 0:
             return x
-        metallic = self._comb_filter(x)
+        metallic = (1 - self.COMB_WET) * x + self.COMB_WET * self._comb_filter(x)
         t = (self._phase + np.arange(len(x))) / self.rate
         self._phase += len(x)
         carrier = np.sin(2 * np.pi * self.SHIMMER_HZ * t).astype(np.float32)
         shimmered = (1 - self.SHIMMER_WET) * metallic + self.SHIMMER_WET * metallic * carrier
         voice = self._voice(shimmered)
         voice = self.LEVEL * np.tanh(voice * self.DRIVE)
-        hiss = self._hiss(self._rng.normal(0, 1, len(x)).astype(np.float32)) * self.HISS
-        return np.clip(voice + hiss, -self.LEVEL, self.LEVEL).astype(np.float32)
+        voice = np.nan_to_num(voice, nan=0.0, posinf=self.LEVEL, neginf=-self.LEVEL)
+        return np.clip(voice, -self.LEVEL, self.LEVEL).astype(np.float32)
 
     def finish(self) -> np.ndarray:
-        """What's left in the filters, then the closing squelch click."""
+        """What's left in the filters, then the closing chirp."""
         tail = self.process(np.zeros(self._voice.tail, dtype=np.float32))
-        click = squelch_click(self.rate, 0.05, 0.22, seed=None if self.seed is None else self.seed + 1)
-        return np.concatenate([tail, np.zeros(int(self.rate * 0.04), np.float32), click])
+        chirp = comms_chirp(self.rate, rising=False, seed=None if self.seed is None else self.seed + 1)
+        return np.concatenate([tail, np.zeros(int(self.rate * 0.03), np.float32), chirp])
 
 
 def radio_fx(samples: np.ndarray, rate: int, seed: int | None = None) -> np.ndarray:
