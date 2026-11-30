@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 
 import pytest
 
@@ -345,3 +346,177 @@ async def test_radio_mode_still_stays_quiet_about_silent_events():
     async with FakeGame(handlers()) as game:
         await make_runner(game, FakeBrain(SILENT + "."), radio=True).handle(watch_event())
     assert chats(game) == []
+
+
+# ------------------------------------------------------------------------------------------- pre-warm
+
+class FakeClaudeProcess:
+    """Stands in for a running claude: answers each stream-json message with one result line."""
+
+    def __init__(self):
+        self.returncode = None
+        self.sent: list[dict] = []
+        self._lines: asyncio.Queue[bytes] = asyncio.Queue()
+        process = self
+
+        class Stdin:
+            def write(self, data: bytes) -> None:
+                message = json.loads(data)
+                process.sent.append(message)
+                process._lines.put_nowait(json.dumps(
+                    {"type": "result", "result": "Online.", "session_id": "s-1"}).encode() + b"\n")
+
+            async def drain(self) -> None:
+                pass
+
+        class Stdout:
+            async def readline(self) -> bytes:
+                return await process._lines.get()
+
+        self.stdin, self.stdout = Stdin(), Stdout()
+
+
+def stub_brain(tmp_path, fail: int = 0, delay: float = 0.05,
+               conversation: Conversation | None = None) -> tuple[ClaudeBrain, list[FakeClaudeProcess]]:
+    """A ClaudeBrain whose _start() makes a FakeClaudeProcess (after `delay`; the first `fail` starts raise)."""
+    brain = ClaudeBrain("claude", tmp_path, conversation or Conversation(tmp_path / "c.json"), log=lambda _: None)
+    started: list[FakeClaudeProcess] = []
+    calls = [0]
+
+    async def stop():
+        if brain.process is not None:
+            brain.process.returncode = 0
+        brain.process = None
+
+    async def start():
+        calls[0] += 1
+        await asyncio.sleep(delay)
+        if calls[0] <= fail:
+            raise RuntimeError("game tools not ready")
+        brain.started_session = brain.conversation.current()
+        brain.process = FakeClaudeProcess()
+        brain.process.session = brain.started_session
+        started.append(brain.process)
+        return brain.process
+
+    brain._start = start
+    brain._stop = stop
+    brain._soul_changed = lambda: False
+    brain._code_changed = lambda: False
+    brain.starts = calls
+    return brain, started
+
+
+async def test_warm_starts_claude_once(tmp_path):
+    brain, started = stub_brain(tmp_path)
+    assert await brain.warm() and await brain.warm()
+    assert brain.starts[0] == 1 and len(started) == 1
+    brain, started = stub_brain(tmp_path)
+    assert all(await asyncio.gather(brain.warm(), brain.warm()))  # overlapping: the second waits for the first
+    assert brain.starts[0] == 1 and len(started) == 1
+
+
+async def test_a_first_turn_during_warm_up_shares_the_started_process(tmp_path):
+    brain, started = stub_brain(tmp_path, delay=0.2)
+    warm = asyncio.create_task(brain.warm())
+    await asyncio.sleep(0.01)  # warm-up holds the lock, mid-start
+    turn = await brain.ask("status?")
+    await warm
+    assert turn.reply == "Online." and brain.starts[0] == 1 and len(started) == 1
+    assert started[0].sent[0]["message"]["content"] == "status?"  # the turn is the first message: no dummy prompt
+
+
+async def test_warm_sends_no_message(tmp_path):
+    brain, started = stub_brain(tmp_path)
+    await brain.warm()
+    assert started[0].sent == []
+
+
+async def test_a_failed_warm_up_leaves_the_brain_usable(tmp_path):
+    lines: list[str] = []
+    brain, started = stub_brain(tmp_path, fail=1)
+    brain.log = lines.append
+    assert await brain.warm() is False
+    assert brain.process is None and any("Pre-warm failed" in line for line in lines)
+    turn = await brain.ask("hello")  # starts it again, normally
+    assert turn.reply == "Online." and brain.starts[0] == 2 and len(started) == 1
+
+
+async def test_runner_warms_the_brain_once_the_game_answers():
+    class WarmBrain(FakeBrain):
+        def __init__(self):
+            super().__init__()
+            self.warmed = 0
+
+        async def warm(self):
+            self.warmed += 1
+            return True
+
+    polls: list[int] = []
+    h = handlers()
+
+    def poll(p):
+        polls.append(p["waitMs"])
+        return {"events": []}
+
+    h["events.poll"] = poll
+    brain = WarmBrain()
+    async with FakeGame(h) as game:
+        runner = make_runner(game, brain)
+        task = asyncio.create_task(runner.run())
+        while len(polls) < 3:
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert brain.warmed == 1 and brain.asked == []  # warmed once, without a turn
+    assert polls[0] == 0 and polls[1] > 0  # the first poll doesn't wait, so warm-up isn't held up 25 s
+    assert ("Listening", CommsBanner.LABELS["listening"][1]) in statuses(game)
+
+
+async def test_runner_survives_a_failing_warm_up():
+    class BadWarm(FakeBrain):
+        async def warm(self):
+            raise RuntimeError("no claude")
+
+    lines: list[str] = []
+    h = handlers()
+    sent = [chat("hi")]
+    h["events.poll"] = lambda p: {"events": [sent.pop(0)] if sent else []}
+    brain = BadWarm()
+    async with FakeGame(h) as game:
+        runner = Runner(Bridge(port=game.port, token=TOKEN), brain, log=lines.append, soul=lambda: SOUL)
+        task = asyncio.create_task(runner.run())
+        while not brain.asked:
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert any("Couldn't pre-warm" in line for line in lines) and brain.asked
+
+
+async def test_a_pre_warmed_session_that_idles_out_before_the_first_turn_starts_fresh(tmp_path):
+    now = [10_000.0]
+    conversation = Conversation(tmp_path / "c.json", session_id="old", last_at=now[0], idle_reset_seconds=3600,
+                                clock=lambda: now[0])
+    brain, started = stub_brain(tmp_path, conversation=conversation)
+    await brain.warm()
+    assert started[0].session == "old"  # resumable when the bridge connected
+    now[0] += 3601  # idles out before the player's first turn
+    await brain.ask("hello")
+    assert brain.starts[0] == 2 and started[1].session is None and started[0].sent == []
+    assert started[1].sent[0]["message"]["content"] == "hello"
+    await brain.ask("again")  # later turns reuse the process as usual
+    assert brain.starts[0] == 2
+
+
+async def test_a_pre_warmed_session_still_fresh_is_reused(tmp_path):
+    now = [10_000.0]
+    conversation = Conversation(tmp_path / "c.json", session_id="old", last_at=now[0], idle_reset_seconds=3600,
+                                clock=lambda: now[0])
+    brain, started = stub_brain(tmp_path, conversation=conversation)
+    await brain.warm()
+    now[0] += 60
+    await brain.ask("hello")
+    assert brain.starts[0] == 1 and started[0].sent[0]["message"]["content"] == "hello"

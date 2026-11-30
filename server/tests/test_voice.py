@@ -193,22 +193,52 @@ async def test_ptt_ignores_key_repeat_and_stale_presses():
 
 # ------------------------------------------------------------------------------------------- radio FX
 
+def test_default_openai_voice_is_onyx_with_ship_ai_instructions():
+    assert voice.TTS_DEFAULTS["openai"] == ("gpt-4o-mini-tts", "onyx")
+    assert voice.TTS_DEFAULTS["elevenlabs"] == ("eleven_multilingual_v2", "JBFqnCBsd6RMkjVDRZzb")
+    text = voice.VOICE_INSTRUCTIONS.lower()
+    assert "crisp" in text and "dry" in text and "urgent" in text
+    assert "lively" not in text and "animated," not in text.replace("never chatty or animated,", "")
+
+
 def test_band_pass_keeps_voice_frequencies_only():
-    for freq, kept in ((1000, True), (2500, True), (80, False), (6000, False)):
+    for freq, kept in ((1000, True), (2500, True), (4500, True), (5500, True), (25, False), (7000, False)):
         x = tone(freq)
         ratio = rms(voice.band_pass(x, RATE)) / rms(x)
         assert (ratio > 0.9) if kept else (ratio < 0.05), (freq, ratio)
 
 
-def test_radio_fx_adds_squelch_clicks_and_limits_the_band():
-    x = tone(1000, 24000) + tone(7000, 24000)
+def test_radio_fx_adds_chirps_and_limits_the_band():
+    x = tone(1000, 24000) + tone(5000, 24000) + tone(8000, 24000)
     out = voice.radio_fx(x, 24000, seed=1)
-    assert len(out) > len(x) and float(np.max(np.abs(out))) <= 0.81
-    click = voice.squelch_click(24000, seed=1)
-    assert np.allclose(out[:len(click)], click)  # opens with the click
+    assert len(out) > len(x) and float(np.max(np.abs(out))) <= voice.RadioFX.LEVEL + 1e-6
+    chirp = voice.comms_chirp(24000, rising=True, seed=1)
+    assert np.allclose(out[:len(chirp)], chirp)  # opens with the chirp
     spectrum = np.abs(np.fft.rfft(out))
     freqs = np.fft.rfftfreq(len(out), 1 / 24000)
-    assert spectrum[(freqs > 6900) & (freqs < 7100)].max() < 0.05 * spectrum[(freqs > 950) & (freqs < 1050)].max()
+
+    def band(f: float) -> float:
+        return float(spectrum[(freqs > f - 50) & (freqs < f + 50)].max())
+
+    assert band(5000) > 0.7 * band(1000)  # crisp up to ~5-6 kHz, not squashed at 3.4 kHz
+    assert band(8000) < 0.05 * band(1000)
+
+
+def test_comms_chirp_is_short_clean_and_quiet_not_a_static_burst():
+    rate = 24000
+    for rising in (True, False):
+        chirp = voice.comms_chirp(rate, rising=rising, seed=5)
+        assert len(chirp) < rate * 0.1  # short
+        assert float(np.max(np.abs(chirp))) <= 0.15  # quiet next to the voice (LEVEL 0.8)
+        assert abs(float(chirp[0])) < 0.01 and abs(float(chirp[-1])) < 0.01  # fades in and out: no click
+        # tonal, not noise: most of the energy sits in the chirp's 1.3-2.1 kHz glide
+        spectrum = np.abs(np.fft.rfft(chirp)) ** 2
+        freqs = np.fft.rfftfreq(len(chirp), 1 / rate)
+        assert spectrum[(freqs > 1100) & (freqs < 2300)].sum() > 0.6 * spectrum.sum()
+    fx = voice.RadioFX(rate, seed=5)
+    assert float(np.max(np.abs(fx.start()))) <= 0.15
+    assert float(np.max(np.abs(fx.finish()[-len(chirp):]))) <= 0.15
+    assert float(np.max(np.abs(voice.squelch_click(rate, seed=5)))) <= 0.06  # the keying tick stays faint
 
 
 def test_dead_channel_static_is_quiet_band_limited_noise():
@@ -257,9 +287,9 @@ async def test_openai_tts_acts_the_part_and_returns_pcm():
     client = FakeOpenAI()
     audio = await voice.OpenAISpeaker(client).synthesize("Hangar doors open.")
     (_, params), = client.calls
-    assert params["model"] == "gpt-4o-mini-tts" and params["voice"] == "ash" and params["response_format"] == "pcm"
+    assert params["model"] == "gpt-4o-mini-tts" and params["voice"] == "onyx" and params["response_format"] == "pcm"
     assert params["input"] == "Hangar doors open."
-    assert "Mars habitat radio" in params["instructions"] and "never monotone" in params["instructions"]
+    assert "onboard AI" in params["instructions"] and "never flat or a cartoon robot" in params["instructions"]
     assert "measured" not in params["instructions"]
     assert len(audio) == 2400 and np.allclose(audio, 0x1000 / 32768)
     client.calls.clear()
@@ -299,12 +329,13 @@ def test_build_call_routes_providers_and_needs_keys():
     assert isinstance(call.tts, voice.OpenAISpeaker) and call.tts.model == "gpt-4o-mini-tts"
     assert call.stt.model == "gpt-4o-mini-transcribe" and call.radio_effect
     assert call.player.device == 2 and call.recorder.device == 0 and call.ptt.target == "v"
-    assert "gpt-4o-mini-tts/ash" in call.describe() and "no chat echo" in call.describe()
-    assert call.tts.voice == "ash" and call.tts.instructions == voice.VOICE_INSTRUCTIONS and not call.echo_chat
-    call = voice.build_call(parse(["--voice", "--tts-voice", "onyx", "--tts-instructions", "Deadpan robot.",
-                                   "--voice-echo-chat"]), runner_for(), banner,
+    assert "gpt-4o-mini-tts/onyx" in call.describe() and "no chat echo" in call.describe()
+    assert call.tts.voice == "onyx" and call.tts.instructions == voice.VOICE_INSTRUCTIONS and not call.echo_chat
+    call = voice.build_call(parse(["--voice", "--tts-voice", "ash", "--tts-instructions", "Deadpan robot.",
+                                   "--voice-echo-chat", "--no-radio-fx"]), runner_for(), banner,
                             env={"OPENAI_API_KEY": "sk-test"}, sd=FakeSD())
-    assert (call.tts.voice, call.tts.instructions, call.echo_chat) == ("onyx", "Deadpan robot.", True)
+    assert (call.tts.voice, call.tts.instructions, call.echo_chat) == ("ash", "Deadpan robot.", True)
+    assert not call.radio_effect
     assert "replies also in chat" in call.describe()
     with pytest.raises(voice.VoiceSetupError, match="ELEVENLABS_API_KEY"):
         voice.build_call(parse(["--voice", "--tts-provider", "elevenlabs"]), runner_for(), banner,
@@ -1185,6 +1216,27 @@ def test_radio_fx_streams_chunk_by_chunk_like_the_whole_buffer():
     assert len(streamed) == len(whole) and np.allclose(streamed, whole, atol=1e-5)
 
 
+def test_radio_fx_stream_stays_finite_and_under_the_level_cap():
+    rate = 24000
+    rng = np.random.default_rng(7)
+    loud = np.concatenate([tone(300, rate, 0.4, 1.0), tone(4000, rate, 0.4, 1.0) * 3,
+                           rng.uniform(-2, 2, rate // 2).astype(np.float32)])
+    fx = voice.RadioFX(rate, seed=7)
+    pieces, rest = [fx.start()], loud
+    for size in (5, 1200, 333, 4800, 17):
+        pieces.append(fx.process(rest[:size]))
+        rest = rest[size:]
+    pieces += [fx.process(rest), fx.finish()]
+    out = np.concatenate(pieces)
+    assert np.all(np.isfinite(out)) and float(np.max(np.abs(out))) <= voice.RadioFX.LEVEL + 1e-6
+    # no seams: a steady tone cut into chunks has no jump bigger than the tone's own slope
+    fx = voice.RadioFX(rate)
+    x = tone(440, rate, 1.0, 0.4)
+    smooth = np.concatenate([fx.process(x[i:i + 777]) for i in range(0, len(x), 777)])[rate // 10:]
+    whole = voice.RadioFX(rate).process(x)[rate // 10:]
+    assert np.allclose(smooth, whole, atol=1e-5)
+
+
 def test_radio_fx_has_a_robotic_sheen_but_keeps_the_voice():
     rate = 24000
     x = tone(1000, rate, 1.0, 0.4)
@@ -1336,7 +1388,7 @@ async def test_openai_tts_streams_pcm_chunks():
     chunks = [c async for c in voice.OpenAISpeaker(client).stream("Copy.")]
     assert all(len(c) for c in chunks) and np.allclose(np.concatenate(chunks), voice.pcm16_to_float(pcm))
     (_, params), (_, size) = client.calls
-    assert params["response_format"] == "pcm" and params["voice"] == "ash" and params["input"] == "Copy."
+    assert params["response_format"] == "pcm" and params["voice"] == "onyx" and params["input"] == "Copy."
     assert size == voice.STREAM_CHUNK_BYTES
 
 
