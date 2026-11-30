@@ -376,22 +376,31 @@ class FakeClaudeProcess:
         self.stdin, self.stdout = Stdin(), Stdout()
 
 
-def stub_brain(tmp_path, fail: int = 0, delay: float = 0.05) -> tuple[ClaudeBrain, list[FakeClaudeProcess]]:
+def stub_brain(tmp_path, fail: int = 0, delay: float = 0.05,
+               conversation: Conversation | None = None) -> tuple[ClaudeBrain, list[FakeClaudeProcess]]:
     """A ClaudeBrain whose _start() makes a FakeClaudeProcess (after `delay`; the first `fail` starts raise)."""
-    brain = ClaudeBrain("claude", tmp_path, Conversation(tmp_path / "c.json"), log=lambda _: None)
+    brain = ClaudeBrain("claude", tmp_path, conversation or Conversation(tmp_path / "c.json"), log=lambda _: None)
     started: list[FakeClaudeProcess] = []
     calls = [0]
+
+    async def stop():
+        if brain.process is not None:
+            brain.process.returncode = 0
+        brain.process = None
 
     async def start():
         calls[0] += 1
         await asyncio.sleep(delay)
         if calls[0] <= fail:
             raise RuntimeError("game tools not ready")
+        brain.started_session = brain.conversation.current()
         brain.process = FakeClaudeProcess()
+        brain.process.session = brain.started_session
         started.append(brain.process)
         return brain.process
 
     brain._start = start
+    brain._stop = stop
     brain._soul_changed = lambda: False
     brain._code_changed = lambda: False
     brain.starts = calls
@@ -485,3 +494,29 @@ async def test_runner_survives_a_failing_warm_up():
         with contextlib.suppress(asyncio.CancelledError):
             await task
     assert any("Couldn't pre-warm" in line for line in lines) and brain.asked
+
+
+async def test_a_pre_warmed_session_that_idles_out_before_the_first_turn_starts_fresh(tmp_path):
+    now = [10_000.0]
+    conversation = Conversation(tmp_path / "c.json", session_id="old", last_at=now[0], idle_reset_seconds=3600,
+                                clock=lambda: now[0])
+    brain, started = stub_brain(tmp_path, conversation=conversation)
+    await brain.warm()
+    assert started[0].session == "old"  # resumable when the bridge connected
+    now[0] += 3601  # idles out before the player's first turn
+    await brain.ask("hello")
+    assert brain.starts[0] == 2 and started[1].session is None and started[0].sent == []
+    assert started[1].sent[0]["message"]["content"] == "hello"
+    await brain.ask("again")  # later turns reuse the process as usual
+    assert brain.starts[0] == 2
+
+
+async def test_a_pre_warmed_session_still_fresh_is_reused(tmp_path):
+    now = [10_000.0]
+    conversation = Conversation(tmp_path / "c.json", session_id="old", last_at=now[0], idle_reset_seconds=3600,
+                                clock=lambda: now[0])
+    brain, started = stub_brain(tmp_path, conversation=conversation)
+    await brain.warm()
+    now[0] += 60
+    await brain.ask("hello")
+    assert brain.starts[0] == 1 and started[0].sent[0]["message"]["content"] == "hello"

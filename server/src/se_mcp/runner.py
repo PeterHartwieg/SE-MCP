@@ -638,6 +638,10 @@ class ClaudeBrain:
         self.started_model: str | None = None
         # Windows: the kill-on-close job holding the running process and everything it starts.
         self.job: claude_cli.ProcessJob | None = None
+        # The session the running process resumed (None: a fresh one), and whether it was pre-warmed and hasn't
+        # had a turn yet: then the first ask() checks that session is still the one to resume (idle reset).
+        self.started_session: str | None = None
+        self.warm_unused = False
 
     def _soul_changed(self) -> bool:
         try:
@@ -695,6 +699,8 @@ class ClaudeBrain:
         self.code_stamp = code_stamp()
         system = self.system_prompt()  # Martin's also stamps the soul; a worker's has none
         session = self.conversation.current()
+        self.started_session = session
+        self.warm_unused = False
         if self.prompt_file:
             args = self.cli_args(session, prompt_file=self._write_prompt(system))
         else:
@@ -768,6 +774,7 @@ class ClaudeBrain:
                 if self.process is not None:  # it died: clear it away first
                     await self._stop()
                 await self._start()
+                self.warm_unused = True
             except Exception as e:
                 self.log(f"! Pre-warm failed, Claude starts with the first turn instead: {e}")
                 with contextlib.suppress(Exception):
@@ -780,6 +787,11 @@ class ClaudeBrain:
             if self.process is not None and (self.process.returncode is not None or self._soul_changed()
                                              or self._code_changed()):
                 await self._stop()
+            if self.process is not None and self.warm_unused and self.conversation.current() != self.started_session:
+                # Pre-warmed resuming a session that has idled out since: start fresh, as a cold start would.
+                self.log("(The pre-warmed session expired; starting a fresh one.)")
+                await self._stop()
+            self.warm_unused = False
             message = {"type": "user", "message": {"role": "user", "content": text}}
             while True:
                 process = self.process or await self._start()
@@ -871,7 +883,7 @@ def build_parser() -> argparse.ArgumentParser:
     voice.add_argument("--tts-voice", help="voice for replies (default: onyx on OpenAI, George on ElevenLabs)")
     voice.add_argument("--tts-instructions",
                        help="how OpenAI's gpt-4o-mini-tts should act the replies, replacing the built-in "
-                            "lively, dryly witty shipboard-AI delivery")
+                            "crisp, dry ship-AI delivery")
     voice.add_argument("--tts-model",
                        help="speech model (default: gpt-4o-mini-tts on OpenAI, eleven_multilingual_v2 on ElevenLabs)")
     voice.add_argument("--no-radio-fx", dest="radio_fx", action="store_false",
