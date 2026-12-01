@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 using Sandbox.Common.ObjectBuilders;
 using Sandbox.Definitions;
@@ -54,26 +56,25 @@ namespace SEMcp.Host
                 plan.Grids = await Task.Run(() => Load(plan));
             var job = await queue.Run(() => Place(p, dispatcher, plan));
             var built = job.Done.Task;
-            if (await Task.WhenAny(built, Task.Delay(TimeSpan.FromSeconds(BuildTimeoutSeconds))) != built)
+            if (await Task.WhenAny(built, Task.Delay(TimeSpan.FromSeconds(BuildTimeoutSeconds))) != built
+                && Interlocked.CompareExchange(ref job.State, Expired, Open) == Open)
             {
                 // A grid whose initialisation failed never calls back, so this is also how a failed build ends.
-                // Unless the last callback got in first, the paste is abandoned and nothing is added.
-                try
-                {
-                    await queue.Run(() =>
-                    {
-                        Abandon(job, new RpcException(ErrorKind.Timeout,
-                            $"The game hadn't built all the pasted grids after {BuildTimeoutSeconds:0} s (one may have failed); nothing was added"));
-                        return true;
-                    });
-                }
-                catch (ObjectDisposedException)
-                {
-                    // The host stopped; AbortAll abandoned it.
-                }
+                // The job is now expired: the last callback, if it still comes, closes the grids instead of adding
+                // them. The cleanup runs on the game thread whenever it gets there; the caller isn't kept waiting
+                // for a stalled game.
+                var timeout = new RpcException(ErrorKind.Timeout,
+                    $"The game hadn't built all the pasted grids after {BuildTimeoutSeconds:0} s (one may have failed); nothing was added");
+                built.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                queue.Run(() => { Abandon(job, timeout); return true; })
+                    .ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted); // closed: AbortAll
+                throw timeout;
             }
+            // Built in time, or the last callback claimed the job first and is adding the grids.
             return await built;
         }
+
+        private const int Open = 0, Committing = 1, Expired = 2;
 
         // A paste whose grids are being built. Touched on the game thread only (the build callbacks come through
         // MySandboxGame.Invoke).
@@ -84,6 +85,8 @@ namespace SEMcp.Host
             public int Pending;         // grids still building
             public bool Over;           // added to the world, or abandoned
             public MySession Session;   // the world it was started in
+            public long Deadline;       // Stopwatch timestamp after which the grids are no longer added
+            public int State;           // Open, then Committing (last callback) or Expired (timeout), whichever is first
         }
 
         private static readonly HashSet<Job> Active = new HashSet<Job>();
@@ -93,6 +96,12 @@ namespace SEMcp.Host
         {
             foreach (var job in Active.ToList())
                 Abandon(job, new RpcException(ErrorKind.NoSession, "The plugin host stopped before the pasted grids were built; nothing was added"));
+        }
+
+        private static void RefuseWhileStopping(Dispatcher dispatcher)
+        {
+            if (dispatcher.Stopping)
+                throw new RpcException(ErrorKind.NoSession, "The plugin host is stopping; nothing was pasted");
         }
 
         // Game thread. Closes the grids built so far (registered with the game by id, never added to the world);
@@ -178,6 +187,7 @@ namespace SEMcp.Host
         // Game thread: checks and the source. A grid in the world is copied now; a blueprint file is read later.
         private static Plan Begin(JsonObject p, Dispatcher dispatcher)
         {
+            RefuseWhileStopping(dispatcher);
             dispatcher.RequireDirector();
             dispatcher.RequireWritable();
             var access = new Access(dispatcher);
@@ -242,6 +252,8 @@ namespace SEMcp.Host
         // and starts building them. The job's task completes (on the game thread) once they're in the world.
         private static Job Place(JsonObject p, Dispatcher dispatcher, Plan plan)
         {
+            // The queue drain at host stop runs this after AbortAll's sweep could have seen it: start nothing then.
+            RefuseWhileStopping(dispatcher);
             dispatcher.RequireDirector();
             dispatcher.RequireWritable();
             var access = new Access(dispatcher);
@@ -288,7 +300,13 @@ namespace SEMcp.Host
 
             MyAPIGateway.Entities.RemapObjectBuilderCollection(grids);
 
-            var job = new Job { Built = new IMyEntity[grids.Count], Pending = grids.Count, Session = MySession.Static };
+            var job = new Job
+            {
+                Built = new IMyEntity[grids.Count],
+                Pending = grids.Count,
+                Session = MySession.Static,
+                Deadline = Stopwatch.GetTimestamp() + (long)(BuildTimeoutSeconds * Stopwatch.Frequency),
+            };
             Active.Add(job);
             void OneBuilt()
             {
@@ -300,6 +318,13 @@ namespace SEMcp.Host
                     // changed, or creative tools may be off now.
                     if (dispatcher.Stopping)
                         throw new RpcException(ErrorKind.NoSession, "The plugin host stopped before the pasted grids were built; nothing was added");
+                    // The game may have stalled past the deadline with this callback and the timeout's abort both
+                    // pending (Invoke callbacks run before the host queue drains): the caller has been, or is
+                    // about to be, told nothing was added, so nothing is.
+                    if (Stopwatch.GetTimestamp() > job.Deadline
+                        || Interlocked.CompareExchange(ref job.State, Committing, Open) != Open)
+                        throw new RpcException(ErrorKind.Timeout,
+                            $"The game hadn't built all the pasted grids after {BuildTimeoutSeconds:0} s; nothing was added");
                     if (MySession.Static != job.Session)
                         throw new RpcException(ErrorKind.NoSession, "The world changed while the grids were being built; nothing was added");
                     dispatcher.RequireDirector();

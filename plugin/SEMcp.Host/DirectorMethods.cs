@@ -151,6 +151,14 @@ namespace SEMcp.Host
                     if (!((MyCubeGrid)g).BlocksDestructionEnabled && mode != "remove")
                         warnings.Add($"'{Dto.GridName(g)}' or the world has destructible blocks off: damage doesn't change it (remove still works)");
 
+            // Any positive hit on an armed, working warhead detonates it (MyWarhead's IMyDestroyableObject.DoDamage
+            // runs before the slim block's integrity is touched), which would blow up blocks outside the selection.
+            // Integrity mode means "leave it standing", so those are left alone; damage mode still hits them.
+            var armed = mode == "integrity" && !removing ? pool.Where(IsArmedWarhead).ToList() : new List<IMySlimBlock>();
+            if (armed.Count > 0)
+                warnings.Add($"Left {armed.Count} armed warhead(s) alone (any hit would detonate them; disarm first): "
+                    + string.Join(", ", armed.Take(MaxListed).Select(b => ((Sandbox.ModAPI.IMyTerminalBlock)b.FatBlock).CustomName)));
+
             int removed = 0, damaged = 0, deformed = 0, unchanged = 0;
             if (!dryRun)
             {
@@ -169,6 +177,8 @@ namespace SEMcp.Host
                                 raze.Add(block);
                                 break;
                             }
+                            if (armed.Contains(block))
+                                break;
                             // At 0 without allowRemove: as low as it goes while still standing. Never below
                             // MinIntegrityLeft, so rounding can't make it lethal.
                             float target = (float)Math.Max(value / 100 * slim.MaxIntegrity, value <= 0 ? 1 : MinIntegrityLeft);
@@ -318,6 +328,9 @@ namespace SEMcp.Host
             float gridModifier = Math.Min(grid.GridGeneralDamageModifier.Value, root.GridGeneralDamageModifier.Value);
             return slim.BlockGeneralDamageModifier * gridModifier * slim.BlockDefinition.GeneralDamageMultiplier * slim.DamageRatio;
         }
+
+        private static bool IsArmedWarhead(IMySlimBlock block) =>
+            block.FatBlock is IMyWarhead warhead && warhead.IsArmed && warhead.IsFunctional;
 
         private static bool IsAiCore(IMySlimBlock block) =>
             (block.FatBlock as Sandbox.ModAPI.IMyTerminalBlock)?.CustomName?.IndexOf(AiCoreTag, StringComparison.OrdinalIgnoreCase) >= 0;

@@ -139,7 +139,16 @@ namespace SEMcp.Host
             }
             finally
             {
-                // Again, whatever the teardown did: anything that still got through is released too.
+                // Whatever the teardown did: pastes still building are abandoned (after the queue drain, which
+                // can't start new ones while stopping) and anything that still got through is released too.
+                try
+                {
+                    DirectorPaste.AbortAll();
+                }
+                catch (Exception e)
+                {
+                    Log($"Paste abort failed: {e.Message}");
+                }
                 dispatcher?.ReleaseAllFlight();
             }
             Log("Host stopped");
@@ -161,7 +170,6 @@ namespace SEMcp.Host
             capture?.Dispose();
             capture = null;
             AppDomain.CurrentDomain.AssemblyResolve -= ResolveLoaded;
-            DirectorPaste.AbortAll();
             queue?.Close();
         }
 

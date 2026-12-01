@@ -198,6 +198,7 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
         - integrity: leave each block at value % integrity (0-100) through the normal damage path: components break
           as in a real hit, so repairs need new ones; below its functional level a block stops working. value 0
           removes the block only with allow_remove=True (else it's left barely standing).
+          Armed warheads are skipped (any hit sets them off).
         - damage: value damage points per block through the normal path (block and world damage modifiers apply;
           light armor has ~100-200 integrity, heavy armor several thousand).
         - deform: bend the armor around each block like an impact (also damages it a little).
