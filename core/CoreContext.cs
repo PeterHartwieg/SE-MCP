@@ -33,6 +33,11 @@ namespace SEMcp.Core
         // Move one item stack the way the inventory screen does: a player request the server carries out, so it
         // also works as a multiplayer client. Null = not available (Core falls back to the server-only ModAPI move).
         public Action<VRage.Game.ModAPI.IMyInventory, VRage.Game.ModAPI.IMyInventory, uint, VRage.MyFixedPoint> TransferByUser { get; set; }
+        // Whether director.* (scene-staging) methods may run now: null = allowed, else the error to throw (not_creative
+        // unless the world is in Creative mode or the local player has creative tools on). The host supplies it; it
+        // needs game internals (MySession.CreativeToolsEnabled). Refuses by default.
+        public Func<RpcException> DirectorRefusal { get; set; } =
+            () => new RpcException(ErrorKind.FeatureDisabled, "Director tools aren't available in this host");
         // Every write is logged here (the SE log), so the player can see what the assistant changed.
         public Action<string> Log { get; set; } = _ => { };
     }

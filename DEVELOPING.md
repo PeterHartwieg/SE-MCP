@@ -22,6 +22,7 @@ AI client ──MCP/stdio──▶ server/ (Python) ──TCP 127.0.0.1:8765, JS
   - The rule that keeps this safe: the Host must leave nothing behind in the game. Anything it registers or adds (event subscriptions, GUI screens, highlights) is undone in `HostModule.Stop()`.
 - **Two runtimes:** Pulsar Legacy runs the game on .NET Framework 4.8, Pulsar Interim on .NET 10. Everything builds for `net48` and `net9.0`; write C# that works on both (no newer-BCL-only APIs). JSON is `System.Text.Json` from the game's own `Bin64` (there's no Newtonsoft).
 - **Python:** `bridge.py` speaks the protocol, `resolve.py` turns names into ids ("Red Ship", "the cargo"), `tools.py` defines the MCP tools, and topic modules (`docking.py`, `surface.py`, `overlay.py`, ...) hold the logic so it can be unit-tested. `fair.py` tags every tool with where its knowledge comes from (see PLAN, M8).
+- **Director tools are a separate server.** Scene-staging tools (paste blueprints, spawn items, wreck blocks, ...) live in `director.py` (`se-mcp-director`), never in `tools.py`: everything `create_server()` registers is the companion's toolset. Their RPCs must use the `director.` prefix: the companion's bridge wrappers refuse it, and the plugin only runs them in Creative mode or with creative tools on (`Dispatcher.RequireDirector`). A new director tool goes in `DIRECTOR_TOOLS` (not `fair.py`), with tests in `test_director.py`.
 
 ## Dev loop
 

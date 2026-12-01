@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using VRageMath;
 
 namespace SEMcp.Core
 {
@@ -37,6 +38,16 @@ namespace SEMcp.Core
             if (node.GetValueKind() == JsonValueKind.Number)
                 return node.GetValue<double>();
             throw new RpcException(ErrorKind.InvalidParams, $"'{name}' must be a number");
+        }
+
+        // A world position or direction: [x, y, z] or {x, y, z}.
+        public static Vector3D Vector(JsonNode node, string what)
+        {
+            if (node is JsonArray a && a.Count == 3)
+                return new Vector3D(a[0].GetValue<double>(), a[1].GetValue<double>(), a[2].GetValue<double>());
+            if (node is JsonObject o && o["x"] != null && o["y"] != null && o["z"] != null)
+                return new Vector3D(o["x"].GetValue<double>(), o["y"].GetValue<double>(), o["z"].GetValue<double>());
+            throw new RpcException(ErrorKind.InvalidParams, $"{what} must be [x,y,z] or {{x,y,z}}");
         }
 
         public static long Id(this JsonObject p, string name)

@@ -41,6 +41,20 @@ namespace SEMcp.Core.Services
             int limit = (int)p.Number("limit", DefaultLimit);
             int offset = (int)p.Number("offset", 0);
 
+            var all = Select(grid, type, nameContains, group, p.Bool("includeSubgrids", true));
+            return new
+            {
+                total = all.Count,
+                offset,
+                blocks = all.Skip(offset).Take(limit).Select(b => Dto.BlockSummary(b, access)).ToList(),
+            };
+        }
+
+        // Terminal blocks of a ship chosen like the terminal's search: a block group (else the grid, with its subgrids
+        // unless includeSubgrids is false), narrowed by type and a name substring; sorted by name. Shared by
+        // blocks.list and the director's bulk on/off (director.set_enabled).
+        internal static List<IMyTerminalBlock> Select(IMyCubeGrid grid, string type, string nameContains, string group, bool includeSubgrids)
+        {
             IEnumerable<IMyTerminalBlock> blocks;
             if (group != null)
             {
@@ -52,7 +66,7 @@ namespace SEMcp.Core.Services
             }
             else
             {
-                var grids = p.Bool("includeSubgrids", true) ? Access.Construct(grid) : new List<IMyCubeGrid> { grid };
+                var grids = includeSubgrids ? Access.Construct(grid) : new List<IMyCubeGrid> { grid };
                 blocks = grids.SelectMany(g => g.GetFatBlocks<IMyTerminalBlock>());
             }
 
@@ -61,17 +75,11 @@ namespace SEMcp.Core.Services
             if (nameContains != null)
                 blocks = blocks.Where(b => b.CustomName?.IndexOf(nameContains, StringComparison.OrdinalIgnoreCase) >= 0);
 
-            var all = blocks.OrderBy(b => b.CustomName, StringComparer.OrdinalIgnoreCase).ToList();
-            return new
-            {
-                total = all.Count,
-                offset,
-                blocks = all.Skip(offset).Take(limit).Select(b => Dto.BlockSummary(b, access)).ToList(),
-            };
+            return blocks.OrderBy(b => b.CustomName, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         // Matches the short type id ("Reactor"), subtype ("LargeBlockSmallGenerator") or display type ("Small Reactor").
-        private static bool MatchesType(IMyTerminalBlock block, string type)
+        internal static bool MatchesType(IMyTerminalBlock block, string type)
         {
             bool Has(string text) => text?.IndexOf(type, StringComparison.OrdinalIgnoreCase) >= 0;
             return Has(Dto.ShortType(block.BlockDefinition.TypeIdString))

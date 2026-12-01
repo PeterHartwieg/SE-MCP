@@ -338,6 +338,34 @@ To set it up:
 
 Add your own `.md` there: a `> one-line description` near the top, a `Name: ...` line, and `## ` sections (the last is where it keeps notes about you). Safety rules (short replies, asking before risky actions) live in the runner, so a personality can't remove them.
 
+## Director tools (scene staging)
+
+A second, separate MCP server, `se-mcp-director`, for whoever sets up a scene: say a crash-landed starship on a planet for a recording. These are game-master tools, not abilities of anyone in the world.
+
+| Tool | What it does |
+|---|---|
+| `director_status` | Whether director tools work right now and why not, the game mode, and the local blueprint folders |
+| `paste_blueprint` | Spawn a local blueprint (`Blueprints\local\<name>`) or a copy of a grid, subgrids attached, owned by you. At a GPS, coordinates, or ahead of you; upright in gravity, then yaw/pitch/roll; resting on the ground or sunk into it (`sink_m`); optionally static and renamed |
+| `spawn_items` | Items into a block's inventory or your suit (`'5000 iron ore, 500 steel plate'`). Only what fits; the rest is reported |
+| `wreck_blocks` | Damage blocks to an integrity %, apply damage points, deform armor, or remove blocks. By name, group, type, a sphere, or a seeded random pick. `dry_run` first; `[AI-CORE]` blocks and whole grids are protected unless you say otherwise; 2000 blocks per call |
+| `set_battery_charge` | Batteries to a % or MWh |
+| `set_blocks_enabled` | Switch a whole ship (or a type, group or name match) on or off |
+| `teleport_player` | Move your character to a GPS or coordinates, standing on the ground, facing somewhere |
+
+**Not for the companion.** The in-game companion (Martin) and its workers can never see or call these: `se-mcp-runner` starts them with only the `space-engineers` server, which doesn't have the director tools under any setting, and their connection refuses every `director.*` call before it reaches the game. `se-mcp-director` itself refuses to start in a session the runner set up.
+
+**Needs Creative.** The plugin runs director calls only in Creative mode, or with creative tools on (Alt+F10 > Creative tools; always available in singleplayer). Otherwise they fail with `not_creative`. Singleplayer is the target. The plugin's `readOnly` setting blocks them too.
+
+**Connect it** as its own MCP client entry. Claude Code in this folder gets it from [.mcp.json](.mcp.json) (`space-engineers-director`). Other clients:
+
+```json
+{ "mcpServers": { "space-engineers-director": {
+    "command": "uv",
+    "args": ["--directory", "C:/path/to/SE-MCP/server", "run", "se-mcp-director"] } } }
+```
+
+Use it next to the normal `space-engineers` server, which is still the one for looking around (`list_grids`, `screenshot`, `list_blocks`).
+
 ## Ship notes
 
 One markdown file per ship in `%AppData%\SpaceEngineers\SEMcp\ships\<Ship Name>.md` (override with `SE_MCP_SHIP_NOTES`): custom scripts, odd layouts, habits. `se_status` and `ship_hud` point at unread notes, and `fly_to`, `dock`, `undock` and `land` stop once until they've been read.
