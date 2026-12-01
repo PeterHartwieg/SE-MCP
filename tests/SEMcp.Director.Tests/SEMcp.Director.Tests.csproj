@@ -7,6 +7,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\plugin\SEMcp.Host\SEMcp.Host.csproj" />
-    <Reference Update="VRage;VRage.Library;VRage.Game;VRage.Math" Private="true" />
+    <Reference Update="VRage;VRage.Library;VRage.Game;VRage.Math;Sandbox.Common;SpaceEngineers.ObjectBuilders" Private="true" />
   </ItemGroup>
 </Project>

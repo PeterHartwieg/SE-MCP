@@ -7,7 +7,8 @@ using VRageMath;
 // Runs against the installed object-builder assemblies without a game session.
 CheckPasteBuilders();
 CheckTypeFilter();
-Console.WriteLine("Director paste builder and block type checks passed.");
+GridCleanupChecks.Run();
+Console.WriteLine("Director paste builder, block type and grid cleanup checks passed.");
 
 static void CheckPasteBuilders()
 {

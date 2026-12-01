@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Sandbox.Common.ObjectBuilders;
 using Sandbox.ModAPI;
 using VRage.Game.ModAPI;
 using VRage.ModAPI;
@@ -44,6 +45,8 @@ namespace SEMcp.Core
 
         private static bool IsLiveGrid(IMyEntity entity) => entity is IMyCubeGrid && !entity.MarkedForClose && !entity.Closed;
 
+        private bool IsWorldGrid(IMyEntity entity) => IsLiveGrid(entity) && !dispatcher.Context.IsGridPreview((IMyCubeGrid)entity);
+
         private static IMyCubeGrid Find(long id)
         {
             var entity = MyAPIGateway.Entities.GetEntityById(id);
@@ -52,10 +55,10 @@ namespace SEMcp.Core
             return (IMyCubeGrid)entity;
         }
 
-        private static IEnumerable<IMyCubeGrid> AllGrids()
+        private IEnumerable<IMyCubeGrid> AllGrids()
         {
             var entities = new HashSet<IMyEntity>();
-            MyAPIGateway.Entities.GetEntities(entities, IsLiveGrid);
+            MyAPIGateway.Entities.GetEntities(entities, IsWorldGrid);
             return entities.Cast<IMyCubeGrid>();
         }
 
@@ -99,17 +102,20 @@ namespace SEMcp.Core
                     throw new RpcException(ErrorKind.InvalidParams, "Each entry in grids must be an entity id or exact grid name");
                 IMyCubeGrid grid;
                 if (long.TryParse(text, out long id))
+                {
                     grid = Find(id);
+                    if (dispatcher.Context.IsGridPreview(grid))
+                        throw new RpcException(ErrorKind.InvalidParams, $"Grid {id} is a preview and cannot be removed");
+                }
                 else
                 {
                     namedCandidates = namedCandidates ?? AllGrids().Where(g => access.InRange(g) && access.CanUse(g)).ToList();
                     grid = FindByName(text, namedCandidates);
                 }
-                if (includeSubgrids)
-                    grids.UnionWith(Access.Construct(grid));
-                else
-                    grids.Add(grid);
+                grids.Add(grid);
             }
+            if (includeSubgrids)
+                grids = ExpandMechanical(grids);
 
             var player = access.Player;
             var character = player.Character;
@@ -136,6 +142,56 @@ namespace SEMcp.Core
                 }
             }
             return new { dryRun, grids = results };
+        }
+
+        private HashSet<IMyCubeGrid> ExpandMechanical(HashSet<IMyCubeGrid> roots)
+        {
+            var world = AllGrids().ToList();
+            var savedLinks = SavedMechanicalLinks(world).ToLookup(link => link.From, link => link.To);
+            var selected = new HashSet<IMyCubeGrid>();
+            var pending = new Queue<IMyCubeGrid>(roots);
+            while (pending.Count > 0)
+            {
+                var grid = pending.Dequeue();
+                if (selected.Contains(grid))
+                    continue;
+                var group = grid.GetGridGroup(GridLinkTypeEnum.Mechanical)?.GetGrids(new List<IMyCubeGrid>());
+                foreach (var member in (group ?? Enumerable.Empty<IMyCubeGrid>()).Prepend(grid))
+                {
+                    if (!IsWorldGrid(member) || !selected.Add(member))
+                        continue;
+                    foreach (var linked in savedLinks[member])
+                        pending.Enqueue(linked);
+                }
+            }
+            return selected;
+        }
+
+        private IEnumerable<(IMyCubeGrid From, IMyCubeGrid To)> SavedMechanicalLinks(List<IMyCubeGrid> world)
+        {
+            if (!world.Any(grid => grid.Physics == null))
+                yield break;
+
+            // A base can keep its saved top-block id even when attachment fails for lack of physics.
+            // Include links in both directions so an explicit subgrid target can find its base and peers.
+            foreach (var grid in world)
+            foreach (var block in grid.GetFatBlocks<IMyMechanicalConnectionBlock>())
+            {
+                bool baseHasPhysics = grid.Physics != null;
+                if (block.Closed || block.MarkedForClose || (baseHasPhysics && block.TopGrid?.Physics != null))
+                    continue;
+                if (!(block.SlimBlock?.GetObjectBuilder() is MyObjectBuilder_MechanicalConnectionBlock builder)
+                    || !builder.TopBlockId.HasValue || builder.TopBlockId.Value == 0)
+                    continue;
+                if (!(MyAPIGateway.Entities.GetEntityById(builder.TopBlockId.Value) is IMyAttachableTopBlock top)
+                    || top.Closed || top.MarkedForClose || (top.Base != null && top.Base != block))
+                    continue;
+                var topGrid = top.CubeGrid;
+                if (!IsWorldGrid(topGrid) || topGrid == grid || (baseHasPhysics && topGrid.Physics != null))
+                    continue;
+                yield return (grid, topGrid);
+                yield return (topGrid, grid);
+            }
         }
 
         private static IMyCubeGrid FindByName(string name, List<IMyCubeGrid> candidates)

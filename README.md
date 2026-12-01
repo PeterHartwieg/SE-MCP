@@ -346,8 +346,8 @@ A second, separate MCP server, `se-mcp-director`, for whoever sets up a scene: s
 |---|---|
 | `director_status` | Whether director tools work right now and why not, the game mode, and the local blueprint folders |
 | `paste_blueprint` | Spawn a local blueprint (`Blueprints\local\<name>`) or a grid copy with physics on every grid, owned by you. Place at a GPS, coordinates or ahead of you. Set gravity alignment, yaw/pitch/roll, ground snap and `sink_m`. The main grid can be static and renamed. The result warns about missing blocks and identifies any grid that still lacks physics |
-| `list_phantom_grids` | Find accessible grids without physics within the range limit. Shows each grid's name, id, block count, position and distance |
-| `remove_grids` | Preview or remove whole grids with or without physics by id or exact name. Defaults to `dry_run=True`. Set `include_subgrids=True` to include mechanically connected grids. Refuses grids you occupy or control |
+| `list_phantom_grids` | Find accessible world grids without physics within the range limit. Shows each grid's name, id, block count, position and distance. Clipboard previews are excluded |
+| `remove_grids` | Preview or remove whole world grids with or without physics by id or exact name. Defaults to `dry_run=True`. Set `include_subgrids=True` to follow mechanical connections, including saved links involving grids without physics. Protects clipboard previews and grids you occupy or control |
 | `spawn_items` | Items into a block's inventory or your suit (`'5000 iron ore, 500 steel plate'`). Only what fits; the rest is reported |
 | `wreck_blocks` | Damage blocks to an integrity %, apply damage points, deform armor, or remove blocks. Select by name, group, type, a sphere, or a seeded random pick. Type filters include `LightArmor`, `HeavyArmor` and `Armor` on both grid sizes. `dry_run` previews the selection. `[AI-CORE]` blocks and whole grids are protected unless you say otherwise. Up to 2000 blocks per call |
 | `set_battery_charge` | Batteries to a % or MWh |

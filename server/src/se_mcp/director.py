@@ -140,7 +140,7 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
 
     @tool
     async def list_phantom_grids(range_m: float | None = None) -> str:
-        """List accessible grids without physics, including broken blueprint pastes hidden by list_grids.
+        """List accessible world grids without physics, including broken blueprint pastes hidden by list_grids.
         Shows grid ids, names, block counts, positions and distances. range_m defaults to the plugin's range limit."""
         radius = logic.finite("range_m", range_m)
         if radius is not None and radius <= 0:
@@ -153,9 +153,10 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
         include_subgrids: bool = False,
         dry_run: bool = True,
     ) -> str:
-        """Remove whole accessible grids with or without physics. Give grid ids or exact names.
+        """Remove whole accessible world grids with or without physics. Give grid ids or exact names.
         dry_run=True (default) previews all selected grids. Set dry_run=False to remove them.
-        include_subgrids=True also selects mechanically connected grids (rotors, pistons and hinges).
+        include_subgrids=True also follows mechanical connections, including saved links on broken pastes.
+        Clipboard previews are protected.
         Get out of the seat and stop controlling any selected grid before removing it."""
         targets = [str(grid).strip() for grid in grids]
         if not targets or not all(targets):

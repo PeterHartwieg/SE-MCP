@@ -41,6 +41,8 @@ namespace SEMcp.Core
         // needs game internals (MySession.CreativeToolsEnabled). Refuses by default.
         public Func<RpcException> DirectorRefusal { get; set; } =
             () => new RpcException(ErrorKind.FeatureDisabled, "Director tools aren't available in this host");
+        // The game marks clipboard previews separately from saved grids. ModAPI doesn't expose IsPreview.
+        public Func<VRage.Game.ModAPI.IMyCubeGrid, bool> IsGridPreview { get; set; } = _ => false;
         // Every write is logged here (the SE log), so the player can see what the assistant changed.
         public Action<string> Log { get; set; } = _ => { };
     }
