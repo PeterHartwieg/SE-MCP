@@ -29,11 +29,11 @@ WRECK_TIMEOUT = 60.0
 
 INSTRUCTIONS = (
     "Director (scene-staging) tools for Space Engineers 1, for the person setting up a scene, not for an in-game "
-    "character: paste blueprints, spawn items, wreck blocks, set battery charge, switch blocks in bulk, teleport the "
-    "player. They need Creative mode or creative tools (Alt+F10 > Creative tools); start with director_status, which "
+    "character: paste blueprints, remove grids, spawn items, wreck blocks, set battery charge, switch blocks in bulk, "
+    "teleport the player. They need Creative mode or creative tools (Alt+F10 > Creative tools); start with director_status, which "
     "also lists the local blueprints. Positions take 'x, y, z', a pasted GPS:... string or the name of one of the "
-    "player's GPS entries. Grid and block names are fuzzy-matched like the space-engineers server's tools (that "
-    "server is the one to look around with: list_grids, list_blocks, screenshot)."
+    "player's GPS entries. remove_grids takes exact names or ids. list_phantom_grids finds grids from broken pastes. "
+    "Use the space-engineers server's list_grids, list_blocks and screenshot to look around."
 )
 
 
@@ -48,6 +48,8 @@ class DirectorTool(NamedTuple):
 DIRECTOR_TOOLS: dict[str, DirectorTool] = {
     "director_status": DirectorTool("director.status", False, "whether director tools are allowed; local blueprints"),
     "paste_blueprint": DirectorTool("director.paste", True, "spawn a local blueprint or a copy of a grid"),
+    "list_phantom_grids": DirectorTool("director.phantoms", False, "find nearby grids without physics"),
+    "remove_grids": DirectorTool("director.remove_grids", True, "preview or remove grids by exact name or id"),
     "spawn_items": DirectorTool("director.spawn_items", True, "add items to a block's inventory or the suit"),
     "wreck_blocks": DirectorTool("director.damage", True, "damage, deform or remove blocks for a wreck"),
     "set_battery_charge": DirectorTool("director.battery_charge", True, "set stored energy of batteries"),
@@ -76,7 +78,11 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
         return server.tool(structured_output=False)(_friendly_errors(fn))
 
     async def grid_id(grid: str | None) -> str:
-        return (await resolve.grid(bridge, grid))["id"]
+        if not grid or grid.strip().lower() in ("current", "this", "my ship", "this ship") or resolve._is_id(grid):
+            return (await resolve.grid(bridge, grid))["id"]
+        live = (await bridge.call("grids.list", {}))["grids"]
+        phantoms = (await bridge.call("director.phantoms"))["grids"]
+        return resolve._pick(grid, live + phantoms, "grid")["id"]
 
     @tool
     async def director_status() -> str:
@@ -119,8 +125,8 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
         anchor: 'bottom' rests the lowest point on the position (default in gravity), 'center' centres it there
         (default in space). sink_m then pushes it down into the ground along gravity (metres); offset adds a world
         vector 'x, y, z' (metres).
-        static=True makes the main grid a station (no physics; right for a half-buried wreck, as a dynamic grid
-        inside terrain gets thrown out). name renames the main grid.
+        static=True makes the main grid a stationary grid with physics, suitable for a half-buried wreck.
+        A dynamic grid inside terrain gets thrown out. name renames the main grid.
         Placement is not checked for collisions. Blocks from mods or DLC this game lacks are skipped (reported)."""
         source_grid = await grid_id(grid) if grid else None
         point = None
@@ -131,6 +137,32 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
             up_m=up_m, yaw=yaw, pitch=pitch, roll=roll, align_to_gravity=align_to_gravity, anchor=anchor,
             ground=ground, sink_m=sink_m, offset=logic.parse_vector("offset", offset), static=static, name=name)
         return logic.paste_text(await bridge.call("director.paste", params, timeout=PASTE_TIMEOUT))
+
+    @tool
+    async def list_phantom_grids(range_m: float | None = None) -> str:
+        """List accessible world grids without physics, including broken blueprint pastes hidden by list_grids.
+        Shows grid ids, names, block counts, positions and distances. range_m defaults to the plugin's range limit."""
+        radius = logic.finite("range_m", range_m)
+        if radius is not None and radius <= 0:
+            return "range_m must be a positive distance in metres."
+        return logic.phantoms_text(await bridge.call("director.phantoms", {"range": radius} if radius is not None else {}))
+
+    @tool
+    async def remove_grids(
+        grids: list[str | int],
+        include_subgrids: bool = False,
+        dry_run: bool = True,
+    ) -> str:
+        """Remove whole accessible world grids with or without physics. Give grid ids or exact names.
+        dry_run=True (default) previews all selected grids. Set dry_run=False to remove them.
+        include_subgrids=True also follows mechanical connections, including saved links on broken pastes.
+        Clipboard previews are protected.
+        Get out of the seat and stop controlling any selected grid before removing it."""
+        targets = [str(grid).strip() for grid in grids]
+        if not targets or not all(targets):
+            return "Give at least one grid id or exact name. Each entry must be non-empty."
+        params = {"grids": targets, "includeSubgrids": include_subgrids, "dryRun": dry_run}
+        return logic.remove_grids_text(await bridge.call("director.remove_grids", params))
 
     @tool
     async def spawn_items(
@@ -192,8 +224,10 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
 
         Which blocks (all filters combine): blocks = comma-separated exact block names, group = a block group;
         neither = every block of the ship (with subgrids unless include_subgrids=False). type narrows by block type,
-        subtype or display name ('Thrust', 'HeavyArmor', 'Battery'). center ('x, y, z', GPS string or GPS name) +
-        radius_m keeps blocks within that sphere. count or fraction (0-1) then picks at random; seed repeats a pick.
+        subtype or display name (e.g. 'Thrust', 'Light Armor Slope', 'Battery'), ignoring case, spaces, underscores
+        and hyphens. 'LightArmor', 'HeavyArmor' and 'Armor' select armor families on both grid sizes.
+        center ('x, y, z', GPS string or GPS name) + radius_m keeps blocks within that sphere. count or fraction
+        (0-1) then picks at random; seed repeats a pick.
         Modes:
         - integrity: leave each block at value % integrity (0-100) through the normal damage path: components break
           as in a real hit, so repairs need new ones; below its functional level a block stops working. value 0
@@ -242,8 +276,9 @@ def create_director_server(bridge: Bridge | None = None) -> MCPServer:
         include_subgrids: bool = True,
     ) -> str:
         """Switch many blocks on or off at once, e.g. power down a whole wreck. With no filter it switches every
-        block with an on/off switch on the ship; type (block type or display name: 'Thrust', 'Light', 'Reactor'),
-        name_contains and group narrow it."""
+        block with an on/off switch on the ship. type matches terminal block type, subtype or display name
+        (e.g. 'Thrust', 'Interior Light', 'Reactor'), ignoring case, spaces, underscores and hyphens.
+        name_contains and group also narrow the selection."""
         params: dict[str, Any] = {"gridId": await grid_id(grid), "enabled": on, "includeSubgrids": include_subgrids}
         for key, val in (("type", type), ("nameContains", name_contains), ("group", group)):
             if val:

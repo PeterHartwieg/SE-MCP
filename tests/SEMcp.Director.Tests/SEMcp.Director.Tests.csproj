@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net9.0</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\plugin\SEMcp.Host\SEMcp.Host.csproj" />
+    <Reference Update="VRage;VRage.Library;VRage.Game;VRage.Math;Sandbox.Common;SpaceEngineers.ObjectBuilders" Private="true" />
+  </ItemGroup>
+</Project>

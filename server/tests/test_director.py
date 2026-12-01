@@ -128,7 +128,8 @@ async def test_crew_guard_refuses_director_methods_without_asking_anyone():
         return {"result": {"ok": True}}
 
     guard = CrewGuardBridge(inner, "http://127.0.0.1:1", "t", post=post)  # type: ignore[arg-type]
-    for method in ("director.status", "director.paste", "director.damage", "director.anything_new"):
+    for method in ("director.status", "director.paste", "director.damage", "director.phantoms", "director.remove_grids",
+                   "director.anything_new"):
         with pytest.raises(BridgeError) as error:
             await guard.call(method, {"gridId": SHIP_ID})
         assert error.value.kind == "director_only"
@@ -141,7 +142,7 @@ async def test_crew_guard_refuses_director_methods_without_asking_anyone():
 
 async def test_readonly_bridge_refuses_director_methods():
     inner = RecordingBridge()
-    for method in ("director.status", "director.paste"):
+    for method in ("director.status", "director.paste", "director.phantoms", "director.remove_grids"):
         with pytest.raises(BridgeError) as error:
             await ReadonlyBridge(inner).call(method)  # type: ignore[arg-type]
         assert error.value.kind == "read_only"
@@ -191,14 +192,17 @@ GPS = [{"name": "Crash Site", "coords": [1000.0, 2000.0, -300.0], "distance": 50
 def handlers_with(**extra):
     handlers = default_handlers()
     handlers["gps.list"] = lambda p: {"gps": GPS}
+    handlers["director.phantoms"] = lambda p: {"range": 5000, "grids": []}
     handlers.update(extra)
     return handlers
 
 
 PASTED = {
     "source": "SpaceX Starship S70", "sourceFile": "bp.sbcB5", "mainGridId": "9001", "mainGrid": "Starship",
-    "isStatic": True, "grids": [{"id": "9001", "name": "Starship", "size": "large", "blocks": 1500, "isStatic": True},
-                                {"id": "9002", "name": "Flap", "size": "large", "blocks": 20, "isStatic": False}],
+    "isStatic": True, "grids": [
+        {"id": "9001", "name": "Starship", "size": "large", "blocks": 1500, "isStatic": True, "hasPhysics": True},
+        {"id": "9002", "name": "Flap", "size": "large", "blocks": 20, "isStatic": False, "hasPhysics": True},
+    ],
     "blocks": 1520, "anchor": "bottom", "target": [1000.0, 2000.0, -300.0], "center": [1000.0, 2030.0, -300.0],
     "forward": [0.0, 0.0, -1.0], "up": [0.0, 1.0, 0.0], "gravityUp": [0.0, 1.0, 0.0], "surface": "Mars",
     "sizeM": [9.0, 60.0, 9.0], "warnings": ["Skipped 2 blocks from DLC you don't own: Hinge x2"],
@@ -222,6 +226,108 @@ async def test_paste_at_a_gps_name_with_a_crash_attitude():
     assert "Pasted SpaceX Starship S70 (bp.sbcB5) as 'Starship' (id 9001): 1520 blocks in 2 grids (1 subgrid)" in text
     assert "static (station)" in text and "snapped to the surface of Mars" in text
     assert "Warning: Skipped 2 blocks from DLC" in text
+
+
+async def test_paste_reports_a_grid_without_physics_and_missing_definitions():
+    reply = {**PASTED,
+             "grids": [PASTED["grids"][0], {**PASTED["grids"][1], "hasPhysics": False}],
+             "warnings": ["Skipped 18 blocks this game has no definition for (missing mod?): NeonTube x18",
+                          "Grid 'Flap' (id 9002) has no physics. Use remove_grids to clean up this paste before retrying."]}
+    async with FakeGame(handlers_with(**{"director.paste": lambda p: reply})) as game:
+        text, _ = await paste(game, blueprint="SpaceX Starship S70", static=True)
+    assert text.startswith("Paste incomplete")
+    assert "Warning: Skipped 18 blocks this game has no definition for" in text
+    assert "Warning: Grid 'Flap' (id 9002) has no physics" in text
+    assert "remove_grids" in text
+
+
+PHANTOM = {"id": "9002001", "name": "Flap", "blocks": 20, "hasPhysics": False,
+           "position": {"x": 1.0, "y": 2.0, "z": 3.0}, "distance": 45}
+
+
+async def test_list_phantom_grids_reports_position_distance_and_id():
+    async with FakeGame(handlers_with(**{"director.phantoms": lambda p: {"range": 200, "grids": [PHANTOM]}})) as game:
+        text = await call_tool(director(game), "list_phantom_grids", range_m=200)
+    assert game.calls == [("director.phantoms", {"range": 200})]
+    assert "within 200 m" in text
+    assert "Flap (id 9002001)" in text and "20 blocks" in text
+    assert "(1.00, 2.00, 3.00)" in text and "45 m away" in text
+
+
+async def test_list_phantom_grids_empty_and_invalid_range():
+    async with FakeGame(handlers_with()) as game:
+        server = director(game)
+        empty = await call_tool(server, "list_phantom_grids")
+        invalid = await call_tool(server, "list_phantom_grids", range_m=0)
+    assert empty == "No accessible grids without physics within 5,000 m."
+    assert "positive distance" in invalid
+    assert game.calls == [("director.phantoms", {})]
+
+
+async def test_remove_grids_previews_by_default_and_passes_names_and_ids_to_game():
+    connected = {**PHANTOM, "id": "9002002", "name": "Hinge top", "hasPhysics": True}
+
+    def remove(p):
+        return {"dryRun": p["dryRun"], "grids": [PHANTOM, connected]}
+
+    async with FakeGame(handlers_with(**{"director.remove_grids": remove})) as game:
+        server = director(game)
+        preview = await call_tool(server, "remove_grids", grids=["Flap", 9002002])
+        queued = await call_tool(server, "remove_grids", grids=["9002001"], include_subgrids=True, dry_run=False)
+        empty = await call_tool(server, "remove_grids", grids=[" "])
+    assert game.calls == [
+        ("director.remove_grids", {"grids": ["Flap", "9002002"], "includeSubgrids": False, "dryRun": True}),
+        ("director.remove_grids", {"grids": ["9002001"], "includeSubgrids": True, "dryRun": False}),
+    ]
+    assert preview.startswith("Dry run") and "Flap (id 9002001)" in preview and "no physics" in preview
+    assert queued.startswith("Queued 2 grids for removal") and "Hinge top (id 9002002)" in queued
+    assert "Give at least one grid" in empty
+
+
+@pytest.mark.parametrize("kind,message", [
+    ("invalid_params", "Get out of the seat before removing the grid"),
+    ("access_denied", "Grid 'Flap' belongs to someone else"),
+    ("out_of_range", "Grid 'Flap' is 7000 m away (max 5000 m)"),
+    ("not_creative", "Director tools need Creative mode"),
+    ("read_only", "The plugin is read-only"),
+])
+async def test_remove_grids_surfaces_game_refusals(kind, message):
+    def refuse(_):
+        raise FakeGameError(kind, message)
+
+    async with FakeGame(handlers_with(**{"director.remove_grids": refuse})) as game:
+        text = await call_tool(director(game), "remove_grids", grids=["9002001"], dry_run=False)
+    assert text == f"Error ({kind}): {message}"
+
+
+@pytest.mark.parametrize("tool_name,rpc,arguments", [
+    ("wreck_blocks", "director.damage", {"mode": "deform"}),
+    ("set_battery_charge", "director.battery_charge", {"percent": 50}),
+    ("set_blocks_enabled", "director.set_enabled", {"on": False}),
+])
+@pytest.mark.parametrize("grid", ["Flap", PHANTOM["id"]])
+async def test_director_block_tools_report_physicsless_grid(tool_name, rpc, arguments, grid):
+    message = "Grid 'Flap' (id 9002001) has no physics (broken paste?). Use remove_grids and paste again."
+
+    def refuse(p):
+        assert p["gridId"] == PHANTOM["id"]
+        raise FakeGameError("invalid_params", message)
+
+    async with FakeGame(handlers_with(**{
+        "director.phantoms": lambda p: {"range": 5000, "grids": [PHANTOM]}, rpc: refuse,
+    })) as game:
+        text = await call_tool(director(game), tool_name, grid=grid, **arguments)
+    assert text == f"Error (invalid_params): {message}"
+
+
+async def test_director_name_lookup_refuses_a_name_shared_by_a_phantom_and_a_live_grid():
+    async with FakeGame(handlers_with(**{
+        "director.phantoms": lambda p: {"range": 5000, "grids": [{**PHANTOM, "name": "Miner"}]},
+    })) as game:
+        text = await call_tool(director(game), "wreck_blocks", grid="Miner", mode="deform")
+    assert "'Miner' matches 2 grids" in text
+    assert SHIP_ID in text and PHANTOM["id"] in text
+    assert not any(m == "director.damage" for m, _ in game.calls)
 
 
 async def test_paste_takes_a_raw_gps_string_and_an_offset():
@@ -377,7 +483,32 @@ async def test_wreck_dry_run_text():
     async with FakeGame(handlers_with(**{"director.damage": lambda p: dry})) as game:
         text = await call_tool(director(game), "wreck_blocks", mode="remove", count=40, dry_run=True)
     assert text.startswith("Dry run on Miner: 40 blocks would get removal.")
+    assert "game frame" not in text
     assert next(p for m, p in game.calls if m == "director.damage")["count"] == 40
+
+
+@pytest.mark.parametrize("mode,removed,damaged,deformed,queued", [
+    ("remove", 40, 0, 0, False),
+    ("integrity", 40, 0, 0, False),
+    ("integrity", 0, 40, 0, True),
+    ("damage", 0, 40, 0, True),
+    ("deform", 0, 0, 40, False),
+])
+def test_wreck_timing_note_only_for_potentially_queued_damage(mode, removed, damaged, deformed, queued):
+    text = logic.damage_text({**WRECKED, "mode": mode, "removed": removed, "damaged": damaged, "deformed": deformed})
+    assert ("later in the game frame" in text) == queued
+    assert "Damage lands on the next game frame" not in text
+
+
+async def test_wreck_zero_match_warns_and_suggests_types():
+    reply = {**WRECKED, "mode": "deform", "value": None, "selected": 0, "damaged": 0, "unchanged": 0,
+             "seed": None, "byType": [], "namedCount": 0, "named": [], "skippedAiCore": [],
+             "availableTypes": ["Light Armor Block", "Battery"]}
+    async with FakeGame(handlers_with(**{"director.damage": lambda p: reply})) as game:
+        text = await call_tool(director(game), "wreck_blocks", grid="Miner", mode="deform", type="Missing-Armor")
+    assert text.startswith("Warning: No blocks matched on Miner.")
+    assert "Light Armor Block, Battery" in text
+    assert "deformation on 0 blocks" not in text
 
 
 @pytest.mark.parametrize("arguments,expected", [
@@ -433,6 +564,15 @@ async def test_set_blocks_enabled_and_teleport():
     assert calls["director.teleport"] == {"position": [1000.0, 2000.0, -300.0], "ground": True, "lookAt": [0.0, 0.0, 0.0]}
     assert off.startswith("Turned off 3 blocks on Miner: A, B, C.")
     assert "Teleported to Crash Site on Mars" in tp and "0.38 g" in tp
+
+
+async def test_set_blocks_enabled_warns_when_no_type_matches():
+    reply = {"grid": "Miner", "enabled": False, "matched": 0, "availableTypes": ["Battery", "Interior Light"],
+             "warnings": ["No blocks matched on Miner."]}
+    async with FakeGame(handlers_with(**{"director.set_enabled": lambda p: reply})) as game:
+        text = await call_tool(director(game), "set_blocks_enabled", on=False, type="Missing-Type")
+    assert text.startswith("Warning: No blocks matched on Miner.")
+    assert "Battery, Interior Light" in text
 
 
 def test_angles_fold_into_one_turn():

@@ -6,6 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SEMcp.Director.Tests" />
     <ProjectReference Include="..\..\core\SEMcp.Core.csproj" />
     <!-- Live LCD content: a plugin of its own, loaded by the host when Pulsar doesn't already run it (ScreensLink). -->
     <ProjectReference Include="..\SEScreens\SEScreens.csproj" />

@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
+using Sandbox.Game.Entities;
 using Sandbox.Game.World;
 using SEMcp.Core;
 using SEMcp.Loader;
@@ -64,6 +65,7 @@ namespace SEMcp.Host
                 TransferByUser = HostMethods.TransferByUser,
                 ItemCapacity = HostMethods.ItemCapacity,
                 DirectorRefusal = DirectorMethods.Refusal,
+                IsGridPreview = grid => grid is MyCubeGrid cubeGrid && cubeGrid.IsPreview,
                 Log = message => context.Log(message),
             });
 
