@@ -115,6 +115,13 @@ namespace SEMcp.Core.Services
                 int chosen = index ?? Math.Max(0, inventories.FindIndex(inv => Accepts(inv, type, integral)));
                 var inventory = inventories[chosen];
                 double fits = AmountThatFits(inventory, type, amount, integral);
+                // AddItems runs its own capacity check, which rounds differently from CanItemsBeAdded, and
+                // refuses the whole amount if that doesn't fit; so size the add by it too.
+                double? capacity = dispatcher.Context.ItemCapacity(inventory, def.Id);
+                if (capacity != null)
+                    fits = Math.Min(fits, integral ? Math.Floor(capacity.Value) : Math.Floor(capacity.Value * 100) / 100);
+                // What was added is measured, not assumed: AddItems doesn't say whether it took the items.
+                double before = (double)inventory.GetItemAmount(type);
                 if (fits > 0)
                 {
                     var ob = (MyObjectBuilder_PhysicalObject)MyObjectBuilderSerializer.CreateNewObject(def.Id);
@@ -122,11 +129,12 @@ namespace SEMcp.Core.Services
                         bottle.GasLevel = 1f;
                     inventory.AddItems((MyFixedPoint)fits, ob);
                 }
+                double added = Math.Max(0, (double)inventory.GetItemAmount(type) - before);
                 string reason = null;
-                if (fits < amount)
+                if (added < amount)
                     reason = fits <= 0 && !Accepts(inventory, type, integral)
                         ? "this inventory doesn't take that item, or is full"
-                        : "not enough room";
+                        : fits > 0 && added <= 0 ? "the inventory refused it" : "not enough room";
                 results.Add(new
                 {
                     type = Dto.ShortType(def.Id.TypeId.ToString()),
@@ -134,8 +142,8 @@ namespace SEMcp.Core.Services
                     name = def.DisplayNameText,
                     inventory = chosen,
                     requested = amount,
-                    added = Math.Round(fits, 2),
-                    notAdded = Math.Round(amount - fits, 2),
+                    added = Math.Round(added, 2),
+                    notAdded = Math.Round(Math.Max(0, amount - added), 2),
                     reason,
                 });
             }
@@ -205,7 +213,12 @@ namespace SEMcp.Core.Services
                 throw new RpcException(ErrorKind.InvalidParams, "Missing 'enabled' (true = on, false = off)");
             bool on = p.Bool("enabled", true);
             var grid = access.Grid(p.Id("gridId"));
-            var blocks = BlockService.Select(grid, p.String("type"), p.String("nameContains"), p.String("group"), p.Bool("includeSubgrids", true));
+            bool includeSubgrids = p.Bool("includeSubgrids", true);
+            var blocks = BlockService.Select(grid, p.String("type"), p.String("nameContains"), p.String("group"), includeSubgrids);
+            // A group can reach a ship docked by a connector (the terminal system shares groups across it); the
+            // director switches only the chosen ship (and its subgrids, if included).
+            var scope = new HashSet<IMyCubeGrid>(includeSubgrids ? Access.Construct(grid) : new List<IMyCubeGrid> { grid });
+            blocks = blocks.Where(b => scope.Contains(b.CubeGrid)).ToList();
 
             var changed = new List<string>();
             var skipped = new List<string>();

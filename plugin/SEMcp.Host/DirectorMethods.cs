@@ -26,6 +26,8 @@ namespace SEMcp.Host
         public const int MaxBlocksPerCall = 2000;
         private const string AiCoreTag = "[AI-CORE]";
         private const int MaxListed = 60;
+        // The least integrity mode leaves on a block it isn't allowed to remove (the game destroys at ~1/65535).
+        private const float MinIntegrityLeft = 0.01f;
 
         public static void Register(Dispatcher dispatcher)
         {
@@ -167,9 +169,14 @@ namespace SEMcp.Host
                                 raze.Add(block);
                                 break;
                             }
-                            // At 0 without allowRemove: as low as it goes while still standing.
-                            float target = (float)Math.Max(value / 100 * slim.MaxIntegrity, value <= 0 ? 1 : 0);
-                            if (slim.Integrity <= target)
+                            // At 0 without allowRemove: as low as it goes while still standing. Never below
+                            // MinIntegrityLeft, so rounding can't make it lethal.
+                            float target = (float)Math.Max(value / 100 * slim.MaxIntegrity, value <= 0 ? 1 : MinIntegrityLeft);
+                            // DoDamage only queues nonlethal damage (AccumulatedDamage, applied by the grid later
+                            // in the frame), so count what's already pending: a second call in the same frame
+                            // (or a weapon hit) must not add up to a lethal total.
+                            float standing = slim.Integrity - slim.AccumulatedDamage;
+                            if (standing <= target)
                             {
                                 unchanged++;
                                 break;
@@ -180,7 +187,7 @@ namespace SEMcp.Host
                                 unchanged++;
                                 break;
                             }
-                            block.DoDamage((slim.Integrity - target) / scale, MyDamageType.Deformation, true);
+                            block.DoDamage((standing - target) / scale, MyDamageType.Deformation, true);
                             damaged++;
                             break;
                         case "damage":
@@ -244,7 +251,7 @@ namespace SEMcp.Host
                     throw new RpcException(ErrorKind.NotFound,
                         $"No block named {string.Join(", ", missing.Select(m => $"'{m}'"))} on '{Dto.GridName(grid)}' (names must match exactly; see list_blocks)");
                 if (groupName != null)
-                    foreach (var b in GroupMembers(grid, groupName))
+                    foreach (var b in GroupMembers(grid, grids, groupName))
                         chosen.Add(b.SlimBlock);
                 pool = chosen.Where(b => b != null).ToList();
             }
@@ -323,7 +330,10 @@ namespace SEMcp.Host
             return Has(Dto.ShortType(def.Id.TypeId.ToString())) || Has(def.Id.SubtypeName) || Has(def.DisplayNameText);
         }
 
-        private static List<Sandbox.ModAPI.IMyTerminalBlock> GroupMembers(IMyCubeGrid grid, string name)
+        // A named group's members on the grids being worked on. The terminal system shares (and merges) groups
+        // across ships docked by connectors, so members on a docked ship are left out: a director change stays on
+        // the chosen ship (and its subgrids, if included).
+        private static List<Sandbox.ModAPI.IMyTerminalBlock> GroupMembers(IMyCubeGrid grid, List<IMyCubeGrid> scope, string name)
         {
             var groups = new List<IngameBlockGroup>();
             MyAPIGateway.TerminalActionsHelper.GetTerminalSystemForGrid(grid)?.GetBlockGroups(groups);
@@ -331,7 +341,8 @@ namespace SEMcp.Host
                 ?? throw new RpcException(ErrorKind.NotFound, $"No block group '{name}' on '{Dto.GridName(grid)}'");
             var members = new List<IngameTerminalBlock>();
             group.GetBlocks(members);
-            return members.OfType<Sandbox.ModAPI.IMyTerminalBlock>().ToList();
+            var grids = new HashSet<IMyCubeGrid>(scope);
+            return members.OfType<Sandbox.ModAPI.IMyTerminalBlock>().Where(b => grids.Contains(b.CubeGrid)).ToList();
         }
 
         private static List<string> Strings(JsonNode node)
@@ -379,7 +390,7 @@ namespace SEMcp.Host
                     throw new RpcException(ErrorKind.NotFound,
                         $"No battery named {string.Join(", ", missing.Select(m => $"'{m}'"))} on '{Dto.GridName(grid)}'");
                 if (groupName != null)
-                    batteries.AddRange(GroupMembers(grid, groupName).OfType<MyBatteryBlock>());
+                    batteries.AddRange(GroupMembers(grid, grids, groupName).OfType<MyBatteryBlock>());
                 batteries = batteries.Distinct().ToList();
             }
             else

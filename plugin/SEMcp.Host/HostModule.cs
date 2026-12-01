@@ -62,6 +62,7 @@ namespace SEMcp.Host
                 PbCompilerErrors = HostMethods.PbCompilerErrors,
                 CanConvey = HostMethods.CanConvey,
                 TransferByUser = HostMethods.TransferByUser,
+                ItemCapacity = HostMethods.ItemCapacity,
                 DirectorRefusal = DirectorMethods.Refusal,
                 Log = message => context.Log(message),
             });
@@ -160,6 +161,7 @@ namespace SEMcp.Host
             capture?.Dispose();
             capture = null;
             AppDomain.CurrentDomain.AssemblyResolve -= ResolveLoaded;
+            DirectorPaste.AbortAll();
             queue?.Close();
         }
 

@@ -107,6 +107,9 @@ namespace SEMcp.Core
         // Game thread only.
         public void StopAccepting() => stopping = true;
 
+        // The host is stopping (hot reload, unload): work that finishes across frames must not change the world now.
+        public bool Stopping => stopping;
+
         // Host stop (hot reload, unload): every client's flight overrides are released. Game thread only.
         public void ReleaseAllFlight() => ReleaseFlight(null, "the host stopped");
 

@@ -3,8 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
-using System.Threading;
 using System.Threading.Tasks;
+using Sandbox.Common.ObjectBuilders;
 using Sandbox.Definitions;
 using Sandbox.Game.Entities;
 using Sandbox.Game.Multiplayer;
@@ -15,6 +15,7 @@ using SEMcp.Core;
 using VRage;
 using VRage.Game;
 using VRage.Game.ModAPI;
+using VRage.Game.ObjectBuilders.Components;
 using VRage.ModAPI;
 using VRage.ObjectBuilders.Private;
 using VRageMath;
@@ -24,7 +25,9 @@ namespace SEMcp.Host
     // director.paste: spawns a local blueprint (Blueprints\local\<name>) or a copy of a grid in the world (with its
     // rotor/piston/hinge subgrids), placed and turned for a scene. Runs over several frames, like the game's own
     // paste: the blueprint file is read off the game thread, the grids are built with the game's parallel entity
-    // creation, and they're added to the world together once all are built (so mechanical links reconnect).
+    // creation, and they're added to the world together once all are built (so mechanical links reconnect). If a
+    // grid fails to build, the paste times out, the host stops or creative tools go off meanwhile, nothing is
+    // added and the grids built so far are closed.
     // Placement isn't checked against terrain or other grids: a wreck can be half buried on purpose.
     internal static class DirectorPaste
     {
@@ -49,11 +52,73 @@ namespace SEMcp.Host
             var plan = await queue.Run(() => Begin(p, dispatcher));
             if (plan.Folder != null)
                 plan.Grids = await Task.Run(() => Load(plan));
-            var built = await queue.Run(() => Place(p, dispatcher, plan));
+            var job = await queue.Run(() => Place(p, dispatcher, plan));
+            var built = job.Done.Task;
             if (await Task.WhenAny(built, Task.Delay(TimeSpan.FromSeconds(BuildTimeoutSeconds))) != built)
-                throw new RpcException(ErrorKind.Timeout,
-                    $"The game was still building the pasted grids after {BuildTimeoutSeconds:0} s. They may still appear: check list_grids before pasting again.");
+            {
+                // A grid whose initialisation failed never calls back, so this is also how a failed build ends.
+                // Unless the last callback got in first, the paste is abandoned and nothing is added.
+                try
+                {
+                    await queue.Run(() =>
+                    {
+                        Abandon(job, new RpcException(ErrorKind.Timeout,
+                            $"The game hadn't built all the pasted grids after {BuildTimeoutSeconds:0} s (one may have failed); nothing was added"));
+                        return true;
+                    });
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The host stopped; AbortAll abandoned it.
+                }
+            }
             return await built;
+        }
+
+        // A paste whose grids are being built. Touched on the game thread only (the build callbacks come through
+        // MySandboxGame.Invoke).
+        private sealed class Job
+        {
+            public readonly TaskCompletionSource<JsonNode> Done = new TaskCompletionSource<JsonNode>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public IMyEntity[] Built;   // initialised, not in the world yet
+            public int Pending;         // grids still building
+            public bool Over;           // added to the world, or abandoned
+            public MySession Session;   // the world it was started in
+        }
+
+        private static readonly HashSet<Job> Active = new HashSet<Job>();
+
+        // Host stop (hot reload, unload), game thread: pastes still building are abandoned, their grids closed.
+        public static void AbortAll()
+        {
+            foreach (var job in Active.ToList())
+                Abandon(job, new RpcException(ErrorKind.NoSession, "The plugin host stopped before the pasted grids were built; nothing was added"));
+        }
+
+        // Game thread. Closes the grids built so far (registered with the game by id, never added to the world);
+        // a grid still building is closed when its callback arrives.
+        private static void Abandon(Job job, Exception error)
+        {
+            if (job.Over)
+                return;
+            job.Over = true;
+            Active.Remove(job);
+            foreach (var entity in job.Built)
+                CloseQuietly(entity);
+            job.Done.TrySetException(error);
+        }
+
+        private static void CloseQuietly(IMyEntity entity)
+        {
+            try
+            {
+                if (entity != null && !entity.MarkedForClose)
+                    entity.Close();
+            }
+            catch (Exception)
+            {
+                // Already gone.
+            }
         }
 
         // Folder names (relative to Blueprints\local, "/" between levels) that hold a blueprint, for director.status.
@@ -174,8 +239,8 @@ namespace SEMcp.Host
         }
 
         // Game thread: filters what this game can't build, moves and turns the grids, gives them new entity ids,
-        // and starts building them. The returned task completes (on the game thread) once they're in the world.
-        private static Task<JsonNode> Place(JsonObject p, Dispatcher dispatcher, Plan plan)
+        // and starts building them. The job's task completes (on the game thread) once they're in the world.
+        private static Job Place(JsonObject p, Dispatcher dispatcher, Plan plan)
         {
             dispatcher.RequireDirector();
             dispatcher.RequireWritable();
@@ -216,25 +281,37 @@ namespace SEMcp.Host
             if (!string.IsNullOrWhiteSpace(placement.Name))
                 main.DisplayName = placement.Name.Trim();
             long identity = access.IdentityId;
+            foreach (var g in grids)
+                CleanForPaste(g);
             foreach (var block in grids.SelectMany(g => g.CubeBlocks))
                 block.BuiltBy = identity;
 
             MyAPIGateway.Entities.RemapObjectBuilderCollection(grids);
 
-            var done = new TaskCompletionSource<JsonNode>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var built = new IMyEntity[grids.Count];
-            int pending = grids.Count;
+            var job = new Job { Built = new IMyEntity[grids.Count], Pending = grids.Count, Session = MySession.Static };
+            Active.Add(job);
             void OneBuilt()
             {
-                if (Interlocked.Decrement(ref pending) != 0)
+                if (job.Over || --job.Pending != 0)
                     return;
                 try
                 {
-                    done.TrySetResult(Rpc.ToNode(Finish(built, grids, main, identity, plan, result, placement, dispatcher)));
+                    // Frames have passed since the checks above: the host may be stopping, the world may have
+                    // changed, or creative tools may be off now.
+                    if (dispatcher.Stopping)
+                        throw new RpcException(ErrorKind.NoSession, "The plugin host stopped before the pasted grids were built; nothing was added");
+                    if (MySession.Static != job.Session)
+                        throw new RpcException(ErrorKind.NoSession, "The world changed while the grids were being built; nothing was added");
+                    dispatcher.RequireDirector();
+                    dispatcher.RequireWritable();
+                    var report = Rpc.ToNode(Finish(job.Built, grids, main, identity, plan, result, placement, dispatcher));
+                    job.Over = true;
+                    Active.Remove(job);
+                    job.Done.TrySetResult(report);
                 }
                 catch (Exception e)
                 {
-                    done.TrySetException(e);
+                    Abandon(job, e);
                 }
             }
             for (int i = 0; i < grids.Count; i++)
@@ -242,7 +319,12 @@ namespace SEMcp.Host
                 int index = i;
                 var entity = MyAPIGateway.Entities.CreateFromObjectBuilderParallel(grids[i], false, e =>
                 {
-                    built[index] = e;
+                    if (job.Over)
+                    {
+                        CloseQuietly(e); // abandoned meanwhile (timeout, host stop)
+                        return;
+                    }
+                    job.Built[index] = e;
                     OneBuilt();
                 });
                 if (entity == null)
@@ -251,7 +333,36 @@ namespace SEMcp.Host
                     OneBuilt();
                 }
             }
-            return done.Task;
+            return job;
+        }
+
+        // What the game's clipboard clears before a paste: per-block paste setup, anyone seated (a saved pilot is
+        // spawned if that character isn't in the world), characters stored as a cockpit's children, cryo chamber
+        // owners and landing gear locks (a copied gear would try to lock onto what it held). Rotor, piston and
+        // hinge links are kept.
+        private static void CleanForPaste(MyObjectBuilder_CubeGrid grid)
+        {
+            grid.SetupForGridPaste();
+            foreach (var block in grid.CubeBlocks)
+            {
+                if (block is MyObjectBuilder_Cockpit cockpit)
+                {
+                    cockpit.ClearPilotAndAutopilot();
+                    var components = cockpit.ComponentContainer?.Components;
+                    if (components != null)
+                        foreach (var component in components)
+                            if (component.Component is MyObjectBuilder_HierarchyComponentBase hierarchy)
+                                hierarchy.Children?.RemoveAll(child => child is MyObjectBuilder_Character);
+                    (cockpit as MyObjectBuilder_CryoChamber)?.Clear();
+                }
+                else if (block is MyObjectBuilder_LandingGear gear)
+                {
+                    gear.IsLocked = false;
+                    gear.MasterToSlave = null;
+                    gear.AttachedEntityId = null;
+                    gear.LockMode = SpaceEngineers.Game.ModAPI.Ingame.LandingGearMode.Unlocked;
+                }
+            }
         }
 
         // Game thread (the last build callback): adds the grids to the world together and reports them.
