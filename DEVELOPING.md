@@ -31,6 +31,7 @@ dotnet build SEMcp.sln -c Release      # with the game running: hot-reloads Host
 cd server && uv run pytest             # Python tests against a fake game, no SE needed
 ```
 
+- Run `dotnet run --project tests/SEMcp.Director.Tests -c Debug` from the repo root to check director paste builders and armor type filters against the installed assemblies without starting a game.
 - Python changes need the MCP server restarted (in Claude Code: a new session, or `/mcp` → reconnect). To call tools without restarting, use a scratch script: `create_server().call_tool("name", {...})`, or raw RPCs through `se_mcp.bridge.Bridge().call(method, params)`.
 - `npx @modelcontextprotocol/inspector` lets you call tools by hand.
 - Logs: `%AppData%\SpaceEngineers\SpaceEngineers_*.log` (newest), lines starting `[SEMcp]`.

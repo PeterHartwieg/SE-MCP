@@ -93,7 +93,7 @@ namespace SEMcp.Host
             bool dryRun = p.Bool("dryRun", false);
             if (!dryRun)
                 dispatcher.RequireWritable();
-            var grid = access.Grid(p.Id("gridId"));
+            var grid = DirectorGrids.RequirePhysics(access, p.Id("gridId"));
             string mode = (p.String("mode") ?? "integrity").Trim().ToLowerInvariant();
             double value = p.Number("value", double.NaN);
             bool allowRemove = p.Bool("allowRemove", false);
@@ -118,7 +118,10 @@ namespace SEMcp.Host
                 throw new RpcException(ErrorKind.InvalidParams, "maxBlocks must be at least 1");
 
             var grids = p.Bool("includeSubgrids", true) ? Access.Construct(grid) : new List<IMyCubeGrid> { grid };
-            var pool = SelectBlocks(grid, grids, p, out int? seed);
+            foreach (var member in grids)
+                DirectorGrids.RequirePhysics(member);
+            string type = p.String("type");
+            var pool = SelectBlocks(grid, grids, type, p, out int? seed);
 
             var aiCore = pool.Where(IsAiCore).ToList();
             if (aiCore.Count > 0 && !p.Bool("allowAiCore", false))
@@ -142,10 +145,17 @@ namespace SEMcp.Host
                 }
 
             var named = pool.Select(b => (b.FatBlock as Sandbox.ModAPI.IMyTerminalBlock)?.CustomName).Where(n => n != null).ToList();
-            var byType = pool.GroupBy(b => b.BlockDefinition.DisplayNameText ?? b.BlockDefinition.Id.SubtypeName)
+            var byType = pool.GroupBy(DirectorBlockType.DisplayName)
                 .OrderByDescending(g => g.Count()).Take(15)
                 .Select(g => new { type = g.Key, count = g.Count() }).ToList();
             var warnings = new List<string>();
+            List<string> availableTypes = null;
+            if (pool.Count == 0)
+            {
+                warnings.Add($"No blocks matched on {Dto.GridName(grid)}.");
+                if (type != null)
+                    availableTypes = DirectorBlockType.Suggestions(AllBlocks(grids));
+            }
             if (destructive || mode == "integrity")
                 foreach (var g in pool.Select(b => b.CubeGrid).Distinct())
                     if (!((MyCubeGrid)g).BlocksDestructionEnabled && mode != "remove")
@@ -234,11 +244,12 @@ namespace SEMcp.Host
                 namedCount = named.Count,
                 named = named.Take(MaxListed).ToList(),
                 skippedAiCore = aiCore.Select(b => ((Sandbox.ModAPI.IMyTerminalBlock)b.FatBlock).CustomName).ToList(),
+                availableTypes,
                 warnings,
             };
         }
 
-        private static List<IMySlimBlock> SelectBlocks(IMyCubeGrid grid, List<IMyCubeGrid> grids, JsonObject p, out int? seed)
+        private static List<IMySlimBlock> SelectBlocks(IMyCubeGrid grid, List<IMyCubeGrid> grids, string type, JsonObject p, out int? seed)
         {
             seed = null;
             var names = Strings(p["names"]);
@@ -267,17 +278,11 @@ namespace SEMcp.Host
             }
             else
             {
-                pool = grids.SelectMany(g =>
-                {
-                    var blocks = new List<IMySlimBlock>();
-                    g.GetBlocks(blocks);
-                    return blocks;
-                }).ToList();
+                pool = AllBlocks(grids);
             }
 
-            string type = p.String("type");
             if (type != null)
-                pool = pool.Where(b => MatchesType(b, type)).ToList();
+                pool = pool.Where(new DirectorBlockType(type).Matches).ToList();
 
             if (p["center"] != null)
             {
@@ -335,12 +340,12 @@ namespace SEMcp.Host
         private static bool IsAiCore(IMySlimBlock block) =>
             (block.FatBlock as Sandbox.ModAPI.IMyTerminalBlock)?.CustomName?.IndexOf(AiCoreTag, StringComparison.OrdinalIgnoreCase) >= 0;
 
-        // Short type id ("Thrust"), subtype ("LargeBlockArmorBlock") or display name ("Heavy Armor Block").
-        private static bool MatchesType(IMySlimBlock block, string type)
+        private static List<IMySlimBlock> AllBlocks(IEnumerable<IMyCubeGrid> grids)
         {
-            var def = block.BlockDefinition;
-            bool Has(string text) => text?.IndexOf(type, StringComparison.OrdinalIgnoreCase) >= 0;
-            return Has(Dto.ShortType(def.Id.TypeId.ToString())) || Has(def.Id.SubtypeName) || Has(def.DisplayNameText);
+            var blocks = new List<IMySlimBlock>();
+            foreach (var grid in grids)
+                grid.GetBlocks(blocks);
+            return blocks;
         }
 
         // A named group's members on the grids being worked on. The terminal system shares (and merges) groups
@@ -374,7 +379,7 @@ namespace SEMcp.Host
         private static object BatteryCharge(Access access, Dispatcher dispatcher, JsonObject p)
         {
             dispatcher.RequireWritable();
-            var grid = access.Grid(p.Id("gridId"));
+            var grid = DirectorGrids.RequirePhysics(access, p.Id("gridId"));
             bool hasPercent = p["percent"] != null, hasMwh = p["mwh"] != null;
             if (hasPercent == hasMwh)
                 throw new RpcException(ErrorKind.InvalidParams, "Give percent (0-100) or mwh (per battery), one of them");
@@ -385,6 +390,8 @@ namespace SEMcp.Host
                 throw new RpcException(ErrorKind.InvalidParams, "mwh must be 0 or more");
 
             var grids = p.Bool("includeSubgrids", true) ? Access.Construct(grid) : new List<IMyCubeGrid> { grid };
+            foreach (var member in grids)
+                DirectorGrids.RequirePhysics(member);
             var all = grids.SelectMany(g => g.GetFatBlocks<Sandbox.ModAPI.IMyTerminalBlock>()).OfType<MyBatteryBlock>().ToList();
             var names = Strings(p["names"]);
             string groupName = p.String("group");

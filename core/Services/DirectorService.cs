@@ -35,6 +35,7 @@ namespace SEMcp.Core.Services
 
         public void Register()
         {
+            new DirectorGrids(dispatcher, access).Register();
             dispatcher.Register("director.item_types", _ => ItemTypes());
             dispatcher.Register("director.spawn_items", SpawnItems);
             dispatcher.Register("director.set_enabled", SetEnabled);
@@ -204,21 +205,37 @@ namespace SEMcp.Core.Services
             return Math.Floor(low * 100) / 100;
         }
 
-        // Bulk on/off over a ship's functional blocks, chosen the way blocks.list chooses (BlockService.Select).
-        // Unlike the companion's toggle_blocks it may switch a whole ship at once (no filter needed).
+        // Bulk on/off over a ship's functional blocks. Use BlockService for group and name selection.
         private object SetEnabled(JsonObject p)
         {
             dispatcher.RequireWritable();
             if (p["enabled"] == null)
                 throw new RpcException(ErrorKind.InvalidParams, "Missing 'enabled' (true = on, false = off)");
             bool on = p.Bool("enabled", true);
-            var grid = access.Grid(p.Id("gridId"));
+            var grid = DirectorGrids.RequirePhysics(access, p.Id("gridId"));
             bool includeSubgrids = p.Bool("includeSubgrids", true);
-            var blocks = BlockService.Select(grid, p.String("type"), p.String("nameContains"), p.String("group"), includeSubgrids);
             // A group can reach a ship docked by a connector (the terminal system shares groups across it); the
             // director switches only the chosen ship (and its subgrids, if included).
             var scope = new HashSet<IMyCubeGrid>(includeSubgrids ? Access.Construct(grid) : new List<IMyCubeGrid> { grid });
+            foreach (var member in scope)
+                DirectorGrids.RequirePhysics(member);
+            string type = p.String("type");
+            var blocks = BlockService.Select(grid, null, p.String("nameContains"), p.String("group"), includeSubgrids);
             blocks = blocks.Where(b => scope.Contains(b.CubeGrid)).ToList();
+            if (type != null)
+            {
+                var matcher = new DirectorBlockType(type);
+                blocks = blocks.Where(b => matcher.Matches(b.SlimBlock)).ToList();
+            }
+            var warnings = new List<string>();
+            List<string> availableTypes = null;
+            if (blocks.Count == 0)
+            {
+                warnings.Add($"No blocks matched on {Dto.GridName(grid)}.");
+                if (type != null)
+                    availableTypes = DirectorBlockType.Suggestions(scope
+                        .SelectMany(g => g.GetFatBlocks<IMyTerminalBlock>()).Select(b => b.SlimBlock));
+            }
 
             var changed = new List<string>();
             var skipped = new List<string>();
@@ -255,6 +272,8 @@ namespace SEMcp.Core.Services
                 unchanged,
                 noSwitch,
                 skipped = skipped.Take(MaxListed).ToList(),
+                availableTypes,
+                warnings,
             };
         }
 

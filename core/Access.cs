@@ -69,11 +69,16 @@ namespace SEMcp.Core
             dispatcher.RequireSession();
             if (!(MyAPIGateway.Entities.GetEntityById(id) is IMyCubeGrid grid) || grid.Physics == null)
                 throw new RpcException(ErrorKind.NotFound, $"No grid with id {id}");
+            RequireGridAccess(grid);
+            return grid;
+        }
+
+        internal void RequireGridAccess(IMyCubeGrid grid)
+        {
             if (!CanUse(grid))
                 throw new RpcException(ErrorKind.AccessDenied, $"Grid '{grid.CustomName}' belongs to someone else");
             if (!InRange(grid))
                 throw new RpcException(ErrorKind.OutOfRange, $"Grid '{grid.CustomName}' is {Distance(grid):F0} m away (max {dispatcher.Context.MaxRangeMeters:F0} m)");
-            return grid;
         }
 
         // Looks up a terminal block the player may use.

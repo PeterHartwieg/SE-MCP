@@ -205,7 +205,7 @@ namespace SEMcp.Host
             }
             else
             {
-                var grid = access.Grid(p.Id("gridId"));
+                var grid = DirectorGrids.RequirePhysics(access, p.Id("gridId"));
                 plan.Source = Dto.GridName(grid);
                 plan.SourceFile = "world";
                 plan.Grids = Access.Construct(grid).Select(g => (MyObjectBuilder_CubeGrid)g.GetObjectBuilder(true)).ToList();
@@ -284,12 +284,7 @@ namespace SEMcp.Host
             var placement = Placement.Parse(p);
             var result = placement.Solve(access, box, mainBefore);
             foreach (var g in grids)
-            {
-                g.PositionAndOrientation = new MyPositionAndOrientation(Matrix(g) * toMain * result.Main);
-                g.LinearVelocity = default;
-                g.AngularVelocity = default;
-            }
-            main.IsStatic = placement.Static;
+                PrepareGridBuilder(g, Matrix(g) * toMain * result.Main, g == main ? placement.Static : (bool?)null);
             if (!string.IsNullOrWhiteSpace(placement.Name))
                 main.DisplayName = placement.Name.Trim();
             long identity = access.IdentityId;
@@ -361,6 +356,21 @@ namespace SEMcp.Host
             return job;
         }
 
+        internal static void PrepareGridBuilder(MyObjectBuilder_CubeGrid grid, MatrixD world, bool? staticOverride)
+        {
+            // MyGridClipboard enables physics on every pasted grid, including stations.
+            grid.CreatePhysics = true;
+            var pose = new MyPositionAndOrientation(world);
+            var orientation = pose.Orientation;
+            orientation.Normalize();
+            pose.Orientation = orientation;
+            grid.PositionAndOrientation = pose;
+            grid.LinearVelocity = default;
+            grid.AngularVelocity = default;
+            // Keep the director's explicit main-grid override and the source's large subgrid modes.
+            grid.IsStatic = staticOverride ?? (grid.GridSizeEnum == MyCubeSize.Large && grid.IsStatic);
+        }
+
         // What the game's clipboard clears before a paste: per-block paste setup, anyone seated (a saved pilot is
         // spawned if that character isn't in the world), characters stored as a cockpit's children, cryo chamber
         // owners and landing gear locks (a copied gear would try to lock onto what it held). Rotor, piston and
@@ -409,6 +419,8 @@ namespace SEMcp.Host
             if (added.Count == 0)
                 throw new RpcException(ErrorKind.GameError, $"None of {plan.Source}'s grids could be created");
             mainGrid = mainGrid ?? added[0];
+            foreach (var grid in added.Where(g => g.Physics == null))
+                plan.Warnings.Add($"Grid '{Dto.GridName(grid)}' (id {grid.EntityId}) has no physics. Use remove_grids to clean up this paste before retrying.");
             dispatcher.Context.Log($"director: pasted {plan.Source} as '{Dto.GridName(mainGrid)}' ({added.Count} grids)");
 
             var center = added.Aggregate(BoundingBoxD.CreateInvalid(), (b, g) => b.Include(g.WorldAABB)).Center;
@@ -426,6 +438,7 @@ namespace SEMcp.Host
                     size = Dto.Size(g),
                     blocks = Access.BlockCount(g),
                     isStatic = g.IsStatic,
+                    hasPhysics = g.Physics != null,
                 }).ToList(),
                 blocks = added.Sum(Access.BlockCount),
                 anchor = solution.Anchor,

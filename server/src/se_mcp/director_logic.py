@@ -133,7 +133,8 @@ def paste_text(r: dict[str, Any]) -> str:
     grids = r.get("grids") or []
     sub = len(grids) - 1
     where = ", ".join(f"{v:.1f}" for v in r.get("center") or [])
-    lines = [f"Pasted {r.get('source')} ({r.get('sourceFile')}) as '{r.get('mainGrid')}' (id {r.get('mainGridId')}): "
+    outcome = "Paste incomplete for" if any(g.get("hasPhysics") is False for g in grids) else "Pasted"
+    lines = [f"{outcome} {r.get('source')} ({r.get('sourceFile')}) as '{r.get('mainGrid')}' (id {r.get('mainGridId')}): "
              f"{r.get('blocks')} blocks" + (f" in {len(grids)} grids ({sub} subgrid{'s' if sub != 1 else ''})" if sub else "")
              + (", static (station)" if r.get("isStatic") else ", dynamic (ship)") + "."]
     size = r.get("sizeM")
@@ -154,6 +155,31 @@ def paste_text(r: dict[str, Any]) -> str:
 
 def fmt_vec(v: Iterable[float] | None) -> str:
     return "(" + ", ".join(f"{x:.2f}" for x in (v or [])) + ")"
+
+
+def grid_line(grid: dict[str, Any]) -> str:
+    position = fmt_vec(grid["position"][axis] for axis in ("x", "y", "z"))
+    physics = ", no physics" if not grid["hasPhysics"] else ""
+    return (f"- {grid['name']} (id {grid['id']}), {grid['blocks']} blocks{physics}, "
+            f"{grid['distance']:,.0f} m away at {position}")
+
+
+def phantoms_text(r: dict[str, Any]) -> str:
+    grids = r["grids"]
+    radius = f"{r['range']:,.0f} m"
+    if not grids:
+        return f"No accessible grids without physics within {radius}."
+    noun = "grid" if len(grids) == 1 else "grids"
+    return "\n".join([f"Found {len(grids)} accessible {noun} without physics within {radius}."]
+                     + [grid_line(grid) for grid in grids])
+
+
+def remove_grids_text(r: dict[str, Any]) -> str:
+    grids = r["grids"]
+    targets = f"{len(grids)} grid{'s' if len(grids) != 1 else ''}"
+    head = (f"Dry run would remove {targets}. Set dry_run=False to remove them."
+            if r["dryRun"] else f"Queued {targets} for removal.")
+    return "\n".join([head] + [grid_line(grid) for grid in grids])
 
 
 # ------------------------------------------------------------------------------------------------------------ items
@@ -329,6 +355,13 @@ def damage_params(*, grid_id: str, mode: str, value: float | None, blocks: list[
     return params
 
 
+def no_matches(r: dict[str, Any]) -> list[str]:
+    lines = [f"Warning: {w}" for w in r.get("warnings") or [f"No blocks matched on {r.get('grid')}."]]
+    if r.get("availableTypes"):
+        lines.append("Types present on the selected grids include " + ", ".join(r["availableTypes"]) + ".")
+    return lines
+
+
 def damage_text(r: dict[str, Any]) -> str:
     mode, value = r.get("mode"), r.get("value")
     what = {"integrity": f"integrity to {value:g}%" if value is not None else "integrity",
@@ -336,14 +369,17 @@ def damage_text(r: dict[str, Any]) -> str:
             "deform": "deformation", "remove": "removal"}.get(mode, mode)
     head = (f"Dry run on {r.get('grid')}: {r.get('selected')} blocks would get {what}." if r.get("dryRun")
             else f"{r.get('grid')}: {what} on {r.get('selected')} blocks.")
-    lines = [head]
+    selected = r.get("selected")
+    lines = [head] if selected else no_matches(r)
     if not r.get("dryRun"):
         counts = [f"{r[k]} {label}" for k, label in (("damaged", "damaged"), ("deformed", "deformed"),
                                                       ("removed", "removed"), ("unchanged", "already at or below"))
                   if r.get(k)]
         if counts:
-            lines.append("Result: " + ", ".join(counts) + ". (Damage lands on the next game frame.)")
-    if r.get("seed") is not None:
+            lines.append("Result: " + ", ".join(counts) + ".")
+        if r.get("damaged") and mode in ("damage", "integrity"):
+            lines.append("The game can apply nonlethal damage later in the game frame.")
+    if selected and r.get("seed") is not None:
         lines.append(f"Random pick with seed {r['seed']} (pass it again for the same blocks).")
     if r.get("byType"):
         lines.append("By type: " + ", ".join(f"{t['type']} x{t['count']}" for t in r["byType"]))
@@ -353,8 +389,9 @@ def damage_text(r: dict[str, Any]) -> str:
         lines.append("Named blocks: " + ", ".join(named) + (f" and {more} more" if more > 0 else ""))
     if r.get("skippedAiCore"):
         lines.append("Left alone ([AI-CORE], pass allow_ai_core to include): " + ", ".join(r["skippedAiCore"]))
-    for w in r.get("warnings") or []:
-        lines.append(f"Warning: {w}")
+    if selected:
+        for w in r.get("warnings") or []:
+            lines.append(f"Warning: {w}")
     return "\n".join(lines)
 
 
@@ -397,7 +434,7 @@ def battery_text(r: dict[str, Any]) -> str:
 def enabled_text(r: dict[str, Any]) -> str:
     state = "on" if r.get("enabled") else "off"
     if not r.get("matched"):
-        return f"No blocks matched on {r.get('grid')}."
+        return "\n".join(no_matches(r))
     names = r.get("changedNames") or []
     more = r.get("changed", 0) - len(names)
     lines = [f"Turned {state} {r.get('changed', 0)} blocks on {r.get('grid')}"

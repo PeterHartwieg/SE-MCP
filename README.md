@@ -345,16 +345,18 @@ A second, separate MCP server, `se-mcp-director`, for whoever sets up a scene: s
 | Tool | What it does |
 |---|---|
 | `director_status` | Whether director tools work right now and why not, the game mode, and the local blueprint folders |
-| `paste_blueprint` | Spawn a local blueprint (`Blueprints\local\<name>`) or a copy of a grid, subgrids attached, owned by you. At a GPS, coordinates, or ahead of you; upright in gravity, then yaw/pitch/roll; resting on the ground or sunk into it (`sink_m`); optionally static and renamed |
+| `paste_blueprint` | Spawn a local blueprint (`Blueprints\local\<name>`) or a grid copy with physics on every grid, owned by you. Place at a GPS, coordinates or ahead of you. Set gravity alignment, yaw/pitch/roll, ground snap and `sink_m`. The main grid can be static and renamed. The result warns about missing blocks and identifies any grid that still lacks physics |
+| `list_phantom_grids` | Find accessible grids without physics within the range limit. Shows each grid's name, id, block count, position and distance |
+| `remove_grids` | Preview or remove whole grids with or without physics by id or exact name. Defaults to `dry_run=True`. Set `include_subgrids=True` to include mechanically connected grids. Refuses grids you occupy or control |
 | `spawn_items` | Items into a block's inventory or your suit (`'5000 iron ore, 500 steel plate'`). Only what fits; the rest is reported |
-| `wreck_blocks` | Damage blocks to an integrity %, apply damage points, deform armor, or remove blocks. By name, group, type, a sphere, or a seeded random pick. `dry_run` first; `[AI-CORE]` blocks and whole grids are protected unless you say otherwise; 2000 blocks per call |
+| `wreck_blocks` | Damage blocks to an integrity %, apply damage points, deform armor, or remove blocks. Select by name, group, type, a sphere, or a seeded random pick. Type filters include `LightArmor`, `HeavyArmor` and `Armor` on both grid sizes. `dry_run` previews the selection. `[AI-CORE]` blocks and whole grids are protected unless you say otherwise. Up to 2000 blocks per call |
 | `set_battery_charge` | Batteries to a % or MWh |
 | `set_blocks_enabled` | Switch a whole ship (or a type, group or name match) on or off |
 | `teleport_player` | Move your character to a GPS or coordinates, standing on the ground, facing somewhere |
 
 **Not for the companion.** The in-game companion (Martin) and its workers can never see or call these: `se-mcp-runner` starts them with only the `space-engineers` server, which doesn't have the director tools under any setting, and their connection refuses every `director.*` call before it reaches the game. `se-mcp-director` itself refuses to start in a session the runner set up.
 
-**Needs Creative.** The plugin runs director calls only in Creative mode, or with creative tools on (Alt+F10 > Creative tools; always available in singleplayer). Otherwise they fail with `not_creative`. Singleplayer is the target. The plugin's `readOnly` setting blocks them too.
+**Needs Creative.** All director calls except `director_status` require Creative mode or creative tools (Alt+F10 > Creative tools, available in singleplayer). The plugin's `readOnly` setting blocks world changes.
 
 **Connect it** as its own MCP client entry. Claude Code in this folder gets it from [.mcp.json](.mcp.json) (`space-engineers-director`). Other clients:
 
