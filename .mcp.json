@@ -3,6 +3,10 @@
     "space-engineers": {
       "command": "uv",
       "args": ["--directory", "server", "run", "se-mcp"]
+    },
+    "space-engineers-director": {
+      "command": "uv",
+      "args": ["--directory", "server", "run", "se-mcp-director"]
     }
   }
 }

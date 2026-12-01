@@ -452,6 +452,10 @@ namespace SEMcp.Host
         public static void TransferByUser(VRage.Game.ModAPI.IMyInventory src, VRage.Game.ModAPI.IMyInventory dst, uint itemId, VRage.MyFixedPoint amount) =>
             MyInventory.TransferByUser((MyInventory)src, (MyInventory)dst, itemId, -1, amount);
 
+        // What MyInventory.AddItems checks before it accepts an item (CanItemsBeAdded rounds differently).
+        public static double? ItemCapacity(VRage.Game.ModAPI.IMyInventory inventory, MyDefinitionId id) =>
+            inventory is MyInventory inv ? (double)inv.ComputeAmountThatFits(id) : (double?)null;
+
         private static Sandbox.Game.Weapons.MyGunBase GunBase(Sandbox.ModAPI.IMyTerminalBlock block) =>
             (block as IMyGunObject<Sandbox.Game.Weapons.MyGunBase>)?.GunBase;
 

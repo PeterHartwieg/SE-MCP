@@ -80,6 +80,12 @@ READ_METHODS = frozenset({
 })
 
 
+# Director (scene-staging) RPCs: out-of-world admin tools served only by the separate se-mcp-director server
+# (director.py). Never in READ_METHODS, so a read-only worker refuses them; CrewGuardBridge refuses the whole
+# prefix outright, so no session the runner starts (Martin or a worker) can reach them however it's configured.
+DIRECTOR_PREFIX = "director."
+
+
 class ReadonlyBridge:
     """Wraps a Bridge for a read-only worker: reads pass through, anything that would change the game fails with
     a `read_only` error the model can act on."""
@@ -127,6 +133,11 @@ class CrewGuardBridge:
         return response.json()
 
     async def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        if method.startswith(DIRECTOR_PREFIX):
+            # Not a lock question: the companion and its workers never get director tools. Refused before the crew
+            # API or the game hears of it.
+            raise BridgeError("director_only", f"'{method}' is a director (scene-staging) method; the companion "
+                                               "and its workers can't use director tools.")
         if method in READ_METHODS:
             return await self.inner.call(method, params, **kwargs)
         try:

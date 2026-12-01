@@ -62,6 +62,8 @@ namespace SEMcp.Host
                 PbCompilerErrors = HostMethods.PbCompilerErrors,
                 CanConvey = HostMethods.CanConvey,
                 TransferByUser = HostMethods.TransferByUser,
+                ItemCapacity = HostMethods.ItemCapacity,
+                DirectorRefusal = DirectorMethods.Refusal,
                 Log = message => context.Log(message),
             });
 
@@ -69,6 +71,7 @@ namespace SEMcp.Host
             ToolbarMethods.Register(dispatcher);
             OverlayMethods.Register(dispatcher);
             PathMethods.Register(dispatcher);
+            DirectorMethods.Register(dispatcher);
             MirrorMethods.Register(dispatcher, config.AllowWindowMirror);
             MirrorMethods.BrowserAllowed = config.AllowBrowser;
             StartCapture();
@@ -136,7 +139,16 @@ namespace SEMcp.Host
             }
             finally
             {
-                // Again, whatever the teardown did: anything that still got through is released too.
+                // Whatever the teardown did: pastes still building are abandoned (after the queue drain, which
+                // can't start new ones while stopping) and anything that still got through is released too.
+                try
+                {
+                    DirectorPaste.AbortAll();
+                }
+                catch (Exception e)
+                {
+                    Log($"Paste abort failed: {e.Message}");
+                }
                 dispatcher?.ReleaseAllFlight();
             }
             Log("Host stopped");
@@ -195,6 +207,9 @@ namespace SEMcp.Host
                     return events.Poll(parameters);
                 case "events.recent":
                     return Task.FromResult(events.Recent(parameters));
+                case "director.paste":
+                    // Spans frames (file read, parallel grid building), so it isn't a plain dispatcher handler.
+                    return DirectorPaste.Run(parameters ?? new JsonObject(), dispatcher, queue);
             }
 
             var waiting = System.Diagnostics.Stopwatch.StartNew();

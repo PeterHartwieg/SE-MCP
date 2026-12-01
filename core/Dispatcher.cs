@@ -18,6 +18,12 @@ namespace SEMcp.Core
 
         internal FlightLeases Flight { get; } = new FlightLeases();
 
+        // Director (scene-staging) methods: out-of-world admin tools for whoever stages a scene, served by the
+        // separate se-mcp-director MCP server and never by the companion's. Every method with this prefix except
+        // director.status is refused here unless the session allows creative actions (RequireDirector).
+        public const string DirectorPrefix = "director.";
+        public const string DirectorStatus = "director.status";
+
         // Connections that have closed, and whether the host is stopping. A request is handed to the game thread
         // after it's read, so one from a client can still be queued when its disconnect is: whatever runs after
         // the release (ClientClosed) or the host stop is refused, so it can't leave an override nobody releases.
@@ -45,6 +51,7 @@ namespace SEMcp.Core
             new DockingService(this, access).Register();
             new FlightService(this, access).Register();
             new HudService(this, access).Register();
+            new DirectorService(this, access).Register();
         }
 
         public void Register(string method, Func<JsonObject, object> handler)
@@ -64,6 +71,8 @@ namespace SEMcp.Core
                 throw new RpcException(ErrorKind.UnknownMethod, $"Unknown method '{method}'");
             if (client != FlightLeases.HostClient && (stopping || closedClients.Contains(client)))
                 throw new RpcException(ErrorKind.GameError, "The connection closed before this request ran");
+            if (IsDirector(method) && method != DirectorStatus)
+                RequireDirector();
 
             long outer = CurrentClient;
             CurrentClient = client;
@@ -98,6 +107,9 @@ namespace SEMcp.Core
         // Game thread only.
         public void StopAccepting() => stopping = true;
 
+        // The host is stopping (hot reload, unload): work that finishes across frames must not change the world now.
+        public bool Stopping => stopping;
+
         // Host stop (hot reload, unload): every client's flight overrides are released. Game thread only.
         public void ReleaseAllFlight() => ReleaseFlight(null, "the host stopped");
 
@@ -130,6 +142,18 @@ namespace SEMcp.Core
         {
             if (!Context.IsSessionReady())
                 throw new RpcException(ErrorKind.NoSession, "No world is loaded");
+        }
+
+        public static bool IsDirector(string method) =>
+            method != null && method.StartsWith(DirectorPrefix, StringComparison.Ordinal);
+
+        // Director methods run only in Creative mode or with creative tools on (Alt+F10), on the server.
+        public void RequireDirector()
+        {
+            RequireSession();
+            var refusal = Context.DirectorRefusal();
+            if (refusal != null)
+                throw refusal;
         }
 
         public void RequireWritable()

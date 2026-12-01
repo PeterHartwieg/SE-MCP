@@ -17,6 +17,8 @@ namespace SEMcp.Core
         public const string UnknownMethod = "unknown_method";
         public const string GameError = "game_error";
         public const string Timeout = "timeout";
+        // A director.* (scene-staging) method in a session without Creative mode or creative tools.
+        public const string NotCreative = "not_creative";
     }
 
     public class RpcException : Exception
