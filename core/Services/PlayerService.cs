@@ -16,6 +16,7 @@ namespace SEMcp.Core.Services
     {
         private const double LookRange = 200;
         private static readonly MyDefinitionId Hydrogen = new MyDefinitionId(typeof(MyObjectBuilder_GasProperties), "Hydrogen");
+        private static readonly MyDefinitionId Oxygen = new MyDefinitionId(typeof(MyObjectBuilder_GasProperties), "Oxygen");
 
         private readonly Dispatcher dispatcher;
         private readonly Access access;
@@ -187,8 +188,10 @@ namespace SEMcp.Core.Services
                 alive = !character.IsDead,
                 health = Math.Round((character as IMyDestroyableObject)?.Integrity ?? 0, 1),
                 energy = Math.Round(character.SuitEnergyLevel * 100, 1),
-                // Null when the world has oxygen off: the suit then reads 0, which isn't a real shortage.
-                oxygen = MyAPIGateway.Session.SessionSettings.EnableOxygen ? Math.Round(character.OxygenLevel * 100, 1) : (double?)null,
+                // The suit tank. Not character.OxygenLevel: that is the air where the character is (0 on Mars or
+                // in a cryo pod) even with a full tank. Null when the world has oxygen off: the suit then reads 0,
+                // which isn't a real shortage.
+                oxygen = MyAPIGateway.Session.SessionSettings.EnableOxygen ? Math.Round(character.GetSuitGasFillLevel(Oxygen) * 100, 1) : (double?)null,
                 hydrogen = Math.Round(character.GetSuitGasFillLevel(Hydrogen) * 100, 1),
                 environmentOxygen = MyAPIGateway.Session.SessionSettings.EnableOxygen ? Math.Round(character.EnvironmentOxygenLevel * 100, 1) : (double?)null,
                 jetpack = character.EnabledThrusts,
